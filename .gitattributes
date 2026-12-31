@@ -1,0 +1,2 @@
+# A unified diff contains a single-space context marker on empty lines.
+core-patches/*.patch text eol=lf whitespace=-blank-at-eol

@@ -24,6 +24,17 @@ class NodeStateMachineTest {
     }
 
     @Test
+    fun disconnectedWaitingClearsStaleMeshIndicator() {
+        val running = NodeUiState(state = NodePhase.RunningNetwork, peers = 1,
+            natHint = "Mesh peer connected")
+        val waiting = NodeStateMachine.waiting(running, "Discovering nearby Freenet mesh peer", false)
+        assertEquals(0, waiting.peers)
+        assertEquals(null, waiting.natHint)
+        assertEquals(null, NodeStateMachine.starting(running, NodeMode.Network, "starting", 1L).natHint)
+        assertEquals(null, NodeStateMachine.stopped(running, "stopped", "ok").natHint)
+    }
+
+    @Test
     fun stoppingClearsTheServiceFlag() {
         val running = NodeStateMachine.starting(NodeUiState(), NodeMode.Network, "started", 1L)
         val stopped = NodeStateMachine.stopped(running, "stopped", "ok")

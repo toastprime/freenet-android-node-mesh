@@ -1,76 +1,67 @@
 # Freenet Android Node — Mesh Edition
 
-**An experimental, unofficial fork of [HostFat's Freenet Android Node](https://github.com/HostFat/freenet-android-node).** Huge credit to HostFat and the original Android app contributors for the interface, node management, diagnostics, and storage features. The Freenet engine itself is the work of the [Freenet Project](https://freenet.org) and its [core contributors](https://github.com/freenet/freenet-core).
+**Experimental, unofficial fork of [HostFat's Freenet Android Node](https://github.com/HostFat/freenet-android-node).** Thanks to HostFat and the original Android contributors for the interface, node management, diagnostics and storage features, and to the [Freenet Project](https://github.com/freenet/freenet-core) for the native engine and protocol. This fork is independent of, and not endorsed by, either upstream project.
 
-This fork is independent of both projects. It is not an official Freenet release or endorsed by the upstream developers.
+## Native mesh (0.13)
 
-## What makes this different?
+Mesh Edition runs a full Freenet node with Wi-Fi Direct as an additional transport for nearby phones. Internet-connected nodes advertise for nearby offline peers. A phone without internet can start its native node, discover peers and fetch Freenet contracts through a nearby node.
 
-The upstream Android app runs a full Freenet node over your usual internet connection. Mesh Edition adds **Wi-Fi Direct peer discovery and native Freenet routing between nearby phones**, even when one has no internet or mobile service.
-
-- **No hotspot or ISP connection required between the phones.** Nearby compatible phones discover one another and establish a direct Wi-Fi radio link.
-- **Both phones are full Freenet nodes.** There is no permanent client/server role. If one phone has an allowed internet connection, it can also connect to public Freenet peers and route Freenet traffic for the offline phone.
-- **Existing Freenet apps work normally.** The original local API stays on `http://127.0.0.1:7509/`. River, Radica, and other Freenet apps can use the node without a mesh-specific protocol.
-- **Original Android app controls are retained.** Use the familiar node settings, resource limits, storage, logs, configuration editor, and identity backup.
-- **Separate app storage and identity.** No root, system-wide VPN, access to contacts, SMS, or personal photos is required.
-
-This is **Freenet-only routing**, not general internet sharing. It does not replace a cellular carrier, provide ordinary web access, or guarantee anonymous communication.
+- **One persistent Freenet process.** Android discovers and authenticates nearby radio endpoints; the Rust core adds and removes those routes while running rather than restarting on each mesh change.
+- **Both phones run full nodes.** No permanent master or hotspot. A permitted internet uplink can connect a phone to public Freenet peers and serve nearby offline nodes.
+- **Existing apps and settings.** The local API remains at `http://127.0.0.1:7509/`; River, Radica and other Freenet clients use the normal protocol and API. Upstream controls, identity backup, resource limits, storage and diagnostics remain.
+- **App-private data.** No root, system-wide VPN, general internet proxy, or access to contacts, SMS or personal photos. Native Freenet stores contracts in its own app storage. Android requires Nearby Devices, precise foreground location and notification permission; the app does not read GPS coordinates.
 
 ```mermaid
 flowchart LR
-    A["Offline phone<br/>Full Freenet node"] <-->|Wi-Fi Direct, native Freenet UDP| B["Online phone<br/>Full Freenet node"]
-    B <-->|Internet uplink| C["Public Freenet peers"]
-    D["River / Radica / browser"] -->|localhost:7509| A
+    A["Offline phone: full Freenet node"] <-->|Wi-Fi Direct / native Freenet UDP| B["Online phone: full Freenet node"]
+    B <-->|Allowed internet uplink| C["Public Freenet peers"]
+    D["Local browser or Freenet app"] -->|localhost:7509| A
 ```
+
+The mesh carries **Freenet traffic only**, not ordinary web browsing or cellular calls. A real change of the allowed Internet interface may still require a controlled native restart to enforce network policy; nearby mesh topology alone does not.
 
 ## Quick installation and test
 
-This is a development prototype. A public signed-release APK has not been published yet. Build the mesh APK from this repository using the instructions below; an APK from the upstream project is the original app, not Mesh Edition.
+1. Use two ARM64 Android phones with Wi-Fi Direct; the tested devices run Android 16.
+2. Build the APK using the instructions below (or use an explicitly identified 0.13 test APK if available). Install it on both devices. Review Android's installation prompt. The fork uses its own application ID.
+3. Stop any other Freenet node on each phone before starting Mesh Edition; the usual localhost port 7509 cannot be bound by two nodes on the same device. There is no need to uninstall the original app or erase its data.
+4. If desired, install the node and Freenet apps/browser together in a protected profile, such as Samsung Secure Folder or an Android work profile.
+5. Start the node and grant the required Android permissions. Accept any Android Wi-Fi Direct association prompt. Keep one phone online; on the other enable airplane mode, then enable the **Wi-Fi radio** without connecting to an ordinary Wi-Fi network.
+6. Once a radio peer is authenticated, open a Freenet contract on the offline phone using the local browser/API. The local dashboard can be available before a peer is connected; it is not proof of Internet access.
 
-1. Use two ARM64 Android phones with Wi-Fi Direct support. Android 16 was used in the initial physical test.
-2. Install the **Freenet Mesh Lab** APK on both phones. Android may ask to allow installation from your file manager; review that prompt. The fork has its own application ID, so it can coexist with the upstream app.
-3. **Stop any other Freenet node on each phone** before starting the fork. Only one node on a phone can use localhost port 7509. Back up valuable profiles and identities; uninstalling the old app is not necessary.
-4. Optional but recommended: use a separate protected Android profile, such as Samsung Secure Folder or a work profile. Install your Freenet browser/apps and the node inside the same profile.
-5. Give the app the Android permissions needed for Wi-Fi Direct and foreground operation: Nearby Devices, precise foreground location (required by some devices), and notifications. The mesh does not read GPS coordinates.
-6. Keep one phone connected to Wi-Fi or mobile data. On the other, turn on airplane mode, turn the **Wi-Fi radio back on**, and disconnect from the ordinary Wi-Fi network. Start the node on both phones and accept Android's peer-connection prompt if it appears.
-7. Wait for both nodes to show connected peers. First startup may take a little while. On the offline phone, open `http://127.0.0.1:7509/` or launch a compatible Freenet app in the same profile.
+Use the side menu to adjust network, storage, bandwidth and power policies. Stop the node with the app controls or notification. Freenet nodes may cache contracts; use appropriate storage limits.
 
-Use the original side menu to manage network and bandwidth policies, connection limits, UDP port, and node schedule. Stop the app from its controls or persistent notification when done. If discovery stalls, check that the radio is enabled, both phones are running the same mesh build, the earlier node is stopped, and the necessary Android permissions are granted.
+## Build from source
 
-## Build it yourself
+The current APK uses a modified Freenet core based on upstream **1.0.2**, not the stock upstream binary. The [complete native source patch and build instructions](core-patches/README.md) show how to apply the changes to the pinned upstream checkout and build the ARM64 executable. No previous APKs, signing keys, compiled node binaries, device logs or local data are committed.
 
-Use Android SDK 36, JDK 17, and the included Gradle wrapper. The first mesh version uses the unchanged ARM64 prebuilt Freenet 1.0.2 engine from the [upstream v1.0.2 Android release](https://github.com/HostFat/freenet-android-node/releases/tag/v1.0.2).
-
-```sh
-git clone https://github.com/toastprime/freenet-android-node-mesh.git
-cd freenet-android-node-mesh
-```
-
-Download the upstream APK and verify it against the upstream release checksums. Extract **only** `lib/arm64-v8a/libfreenet.so` from that APK into `android/app/src/main/jniLibs/arm64-v8a/libfreenet.so` in this checkout. The expected executable SHA-256 is `ACDA0345593EE1A71B379923CD2CB595A8497B6A078F6214B1780C1ADF857FAC`.
+With Android SDK 36, JDK 17 and the included Gradle wrapper, place your built native executable at `android/app/src/main/jniLibs/arm64-v8a/libfreenet.so`. Compute its SHA-256, then:
 
 ```sh
 cd android
 ./gradlew :app:assembleDebug :app:testDebugUnitTest \
-  -PprebuiltNode=true -PcoreVersion=1.0.2 -Pabis=arm64-v8a \
-  -PappVersionName=0.1-mesh-fork -PappVersionCode=1
+  -PprebuiltNode=true -PliveMeshCore=true -Pabis=arm64-v8a \
+  "-PliveCoreSha256=YOUR_VERIFIED_EXECUTABLE_SHA256" \
+  -PcoreVersion=1.0.2-mesh-8b296fa6f \
+  -PappVersionName=0.13-native-live-routes -PappVersionCode=13
 ```
 
-On Windows, use `gradlew.bat` and quote each `-P...` argument. The debug APK is at `app/build/outputs/apk/debug/app-debug.apk`. Its signing key is local to your build machine. Review the source and build it yourself if you prefer not to trust someone else's binary.
+On Windows use `gradlew.bat` and quote each `-P...` argument. The generated debug APK is `android/app/build/outputs/apk/debug/app-debug.apk` relative to the repository root; your local signing key and compiled hashes may differ from the tested binary. Keep report-token and release-key variables unset for local test builds.
 
-See [MESH-LAB.md](MESH-LAB.md) for architecture, build notes, and test results. The [upstream development guide](https://github.com/HostFat/freenet-android-node/blob/v1.0.2/docs/DEVELOPING.md) describes the base application and its development tools.
+The upstream automatic release/bump workflows are not used here: they would build or distribute a stock core instead of this patched one. This prototype is intentionally built and tested explicitly.
 
-## Initial results and limitations
+## Testing and limitations
 
-- 114 Android unit tests passed.
-- Native three-node relay proven in an isolated local backend test.
-- Physical test with an online TCL phone and an offline Samsung Galaxy A15: 15 Freenet peers on TCL, one direct peer on Samsung. River loaded on the offline device; Radica recognized the standard local node and loaded.
+- 140 Android unit tests passed; the ARM64 native executable and APK alignment/signature were verified.
+- A real three-node backend test passed: an offline node fetched a fresh contract via a dual-link node, lost the radio route, failed to fetch a different uncached contract while isolated, then recovered after rejoin. The middle node retained the same upstream connection and process.
+- Initial physical 0.13 testing on TCL and Samsung Galaxy A15 confirmed offline startup, an authenticated nearby link, recovery after failed association, and user-reported working, fast browsing. Continuous WAN handoff, multi-client/multi-hop radio behavior, long-duration battery and locked-screen reliability still require on-device testing.
 
-This is early experimental software. Physical multi-hop routing, prolonged background operation, battery usage, and security hardening need more testing. Freenet nodes may cache content from other peers; use the app's storage and bandwidth settings and stop it when appropriate. Do not rely on this prototype for emergency communications.
+See [native architecture and verification](docs/live-native-mesh.md) for details and artifact checksums. This is a development prototype, not a security audit, anonymity guarantee or emergency communications system.
 
 ## Credit and license
 
-- [HostFat / Freenet Android Node](https://github.com/HostFat/freenet-android-node) — upstream Android implementation, UI and app features.
-- [Freenet Project / freenet-core](https://github.com/freenet/freenet-core) — underlying Freenet engine and protocol.
-- [Freenet Android Node Mesh](https://github.com/toastprime/freenet-android-node-mesh) — experimental mesh transport integration.
+- [HostFat/freenet-android-node](https://github.com/HostFat/freenet-android-node) — upstream Android app, v1.0.2.
+- [freenet/freenet-core](https://github.com/freenet/freenet-core) — native Freenet engine, v1.0.2.
+- [toastprime/freenet-android-node-mesh](https://github.com/toastprime/freenet-android-node-mesh) — experimental mesh integration.
 
-The project remains licensed under the **GNU Affero General Public License v3.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The Freenet name and mark belong to the Freenet Project. We are grateful to the original authors for making this work possible.
+The project and native core changes remain under GNU Affero General Public License v3.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), and the upstream core's license notes. The Freenet name and mark belong to the Freenet Project.

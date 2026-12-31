@@ -328,6 +328,14 @@ internal object ConfigToml {
         return regex.replace(text, "")
     }
 
+    fun clearMeshRole(text: String): String {
+        var result=text
+        for (key in listOf("is-gateway","is_gateway","public-network-address","public_network_address","public-network-port","public_network_port")) {
+            result=removeKey(result,key)
+        }
+        return upsertBoolean(result,"is_gateway",false)
+    }
+
     fun applyBandwidthLimit(text: String, capBytesPerSec: Long?): String =
         if (capBytesPerSec == null || capBytesPerSec <= 0L) {
             removeKey(text, BANDWIDTH_LIMIT_KEY)

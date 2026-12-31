@@ -939,7 +939,7 @@ private fun NodeScreen(
                 SitesPanel(
                     modifier = Modifier.fillMaxSize(),
                     onClose = { showSites = false },
-                    nodeConnected = nodeIsConnected(nodeState.state, nodeState.peers),
+                    nodeReady = nodeCanOpenLocalSite(nodeState.state, nodeState.serviceActive),
                     onStartNode = {
                         withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
                     },

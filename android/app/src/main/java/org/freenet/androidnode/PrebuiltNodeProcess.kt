@@ -13,6 +13,7 @@ import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import win.freecushion.meshnative.MeshRegistry
 import win.freecushion.meshnative.NativePublicBootstrap
+import win.freecushion.meshnative.MeshLaunchArguments
 
 /**
  * Runs the official `freenet` binary, shipped as `libfreenet.so` in jniLibs,
@@ -46,6 +47,8 @@ internal object PrebuiltNodeProcess {
     private val logLock = Any()
     private val lifecycleGen = java.util.concurrent.atomic.AtomicLong(0L)
     private var process: Process? = null
+    @Volatile private var publicBootstrapOn=false
+    fun hasPublicBootstrap():Boolean = synchronized(lock) { publicBootstrapOn && process?.isAlive == true }
     private var logFile: File? = null
     private var logWriter: BufferedWriter? = null
     private var logBytesWritten: Long = 0L
@@ -67,8 +70,8 @@ internal object PrebuiltNodeProcess {
         appendInfoLog("start requested (network)")
         val myGen = lifecycleGen.incrementAndGet()
         val config = JSONObject(configJson)
-        val mesh = MeshRegistry.current()
-            ?: return Result.failure(IllegalStateException("Waiting for confirmed Wi-Fi Direct peer"))
+        val meshPeers = MeshRegistry.snapshot()
+        val mesh = meshPeers.firstOrNull()
         val binary = File(context.applicationInfo.nativeLibraryDir, "libfreenet.so")
         require(binary.isFile) {
             "Prebuilt freenet binary is missing from ${binary.parent}"
@@ -120,6 +123,7 @@ internal object PrebuiltNodeProcess {
             ServiceEventLog.record("start blocked: port $websocketPort in use")
             return@runCatching errorEnvelope(detail, code = "PORT_IN_USE")
         }
+        MeshRegistry.prepareIdentity(context)
         val udpPortMode = UdpPortMode.entries
             .find { it.name.equals(config.optString("udpPortMode"), ignoreCase = true) }
             ?: UdpPortMode.Random
@@ -206,14 +210,30 @@ internal object PrebuiltNodeProcess {
         }
         applyNetworkPortMode(configFile, udpPortMode, coercedCustomPort)
 
-        // One negotiated UDP endpoint, one native process and one persistent
-        // node store. Only an allowed validated uplink fetches public seeds.
-        val effectiveUdpPort = mesh.localPort
-        val uplink = if (config.optBoolean("meshPublicUplink", false)) NativePublicBootstrap.uplink(context) else null
-        val publicSeeds = if (uplink == null) emptyList() else NativePublicBootstrap.load(uplink)
-        if (stopRequested || lifecycleGen.get() != myGen || MeshRegistry.current() != mesh) {
+        // Preserve normal WAN operation without a mesh. Use one stable radio
+        // port for the current discovery session and one persistent node store.
+        val effectiveUdpPort = mesh?.localPort ?: if (MeshRegistry.running()) MeshRegistry.port() else when(udpPortMode) {
+            UdpPortMode.Custom -> coercedCustomPort
+            UdpPortMode.Saved -> ConfigToml.parseInt(configFile.readText(), ConfigToml.NETWORK_PORT_KEY) ?: java.net.DatagramSocket(0).use { it.localPort }
+            UdpPortMode.Random -> java.net.DatagramSocket(0).use { it.localPort }
+        }
+        val unmeteredOnly=config.optBoolean("meshUnmeteredOnly",false)
+        val uplink = if (config.optBoolean("meshPublicUplink", false)) NativePublicBootstrap.uplink(context,unmeteredOnly)
+            ?.takeIf { it.toString()==config.optString("meshUplinkNetwork","") } else null
+        val publicSeeds = if (uplink == null) emptyList() else runCatching { NativePublicBootstrap.load(uplink) }
+            .getOrElse { appendInfoLog("Official public bootstrap unavailable; retaining mesh-only routing");emptyList() }
+        if (publicSeeds.isEmpty() &&
+            (if (BuildConfig.LIVE_MESH_CORE) !MeshRegistry.running() else mesh == null)) {
+            return Result.failure(IllegalStateException("Gateway file is not ready; no allowed public bootstrap or mesh discovery"))
+        }
+        if(publicSeeds.isNotEmpty() && NativePublicBootstrap.uplink(context,unmeteredOnly)!=uplink)
+            return Result.failure(IllegalStateException("Internet interface changed during bootstrap"))
+        if (stopRequested || lifecycleGen.get() != myGen || (!BuildConfig.LIVE_MESH_CORE && MeshRegistry.snapshot() != meshPeers)) {
             return@runCatching successEnvelope("Stopped", "Mesh changed before process launch")
         }
+        // Core persists launch parameters. Clear old role/address fields before
+        // a standalone WAN or new mesh launch so an old private address cannot leak.
+        configFile.writeText(ConfigToml.clearMeshRole(configFile.readText()))
         runtimePrefs.edit().apply {
             if (coreChanged) {
                 putString(NodeBackup.CORE_VERSION_KEY, BuildConfig.CORE_VERSION)
@@ -238,20 +258,11 @@ internal object PrebuiltNodeProcess {
             "--skip-load-from-network",
             "--telemetry-enabled=false",
             "--otel-telemetry-enabled=false",
-            "--is-gateway",
-            "--network-address", if (publicSeeds.isEmpty()) mesh.local else "0.0.0.0",
-            "--network-port", effectiveUdpPort.toString(),
-            "--public-network-address", mesh.local,
-            "--public-network-port", effectiveUdpPort.toString(),
             "--transport-keypair", File(secretsDir, "transport_keypair").absolutePath,
-            "--gateway", mesh.gateway(),
         )
-        for (seed in publicSeeds) {
-            arguments += listOf("--gateway", seed)
-        }
-        if (publicSeeds.isEmpty()) {
-            arguments += listOf("--min-number-of-connections", "1", "--max-number-of-connections", "2")
-        }
+        val localRoutes = if (BuildConfig.LIVE_MESH_CORE) MeshRegistry.ensureRouteFile(context) else null
+        arguments += if (BuildConfig.LIVE_MESH_CORE) MeshLaunchArguments.liveRouting(effectiveUdpPort,publicSeeds)
+            else MeshLaunchArguments.routingAll(meshPeers,effectiveUdpPort,publicSeeds)
 
         val command = mutableListOf(
             "/system/bin/sh",
@@ -270,11 +281,13 @@ internal object PrebuiltNodeProcess {
             put("XDG_DATA_HOME", File(context.filesDir, "freenet").absolutePath)
             put("XDG_CACHE_HOME", context.cacheDir.absolutePath)
             put("TMPDIR", context.cacheDir.absolutePath)
+            if (localRoutes != null) put("FREENET_LOCAL_MESH_ROUTES", localRoutes.absolutePath)
         }
 
         appendInfoLog("starting process: ${arguments.joinToString(" ")}")
         val started = synchronized(processLock) {
-            if (stopRequested || lifecycleGen.get() != myGen || MeshRegistry.current() != mesh) {
+            if (stopRequested || lifecycleGen.get() != myGen || (!BuildConfig.LIVE_MESH_CORE && MeshRegistry.snapshot() != meshPeers) ||
+                (publicSeeds.isNotEmpty()&&NativePublicBootstrap.uplink(context,unmeteredOnly)!=uplink)) {
                 appendInfoLog("start cancelled before spawning process")
                 return@runCatching successEnvelope("Stopped", "Start cancelled before process launch")
             }
@@ -288,6 +301,7 @@ internal object PrebuiltNodeProcess {
             val spawned = builder.start()
             synchronized(lock) {
                 process = spawned
+                publicBootstrapOn=publicSeeds.isNotEmpty()
                 udpPort = effectiveUdpPort
                 startedAtElapsed = SystemClock.elapsedRealtime()
                 cycleCountedForCurrent = false

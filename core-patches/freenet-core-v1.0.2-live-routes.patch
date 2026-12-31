@@ -1,0 +1,1031 @@
+diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
+index e746a7016542f6711f2faabf7bd32e10f80ec3b5..79d208f3e2f625fe1ae0bc1d9c4a4e954c1f5ce4 100644
+--- a/crates/core/src/config.rs
++++ b/crates/core/src/config.rs
+@@ -1729,6 +1729,16 @@ impl ConfigArgs {
+             // --gateways JSON) preserves the precedence contract documented
+             // below at the --gateway merge step.
+             remotely_loaded_gateways
++        } else if self.network_api.skip_load_from_network
++            && crate::node::live_mesh_routes::configured_path().is_some()
++        {
++            // The opted-in mobile launcher supplies currently allowed public
++            // gateways explicitly. With no such entries, do not silently
++            // revive a cached WAN gateway on a forbidden (e.g. metered)
++            // interface. Keep the cache byte-for-byte untouched; the normal
++            // non-mesh skip-load behavior below is unchanged.
++            tracing::info!("Local mesh mode uses only explicitly supplied gateways");
++            remotely_loaded_gateways
+         } else {
+             // Either skip_load_from_network is set (use local file only), or the
+             // remote fetch failed and we need to fall back to the local cache.
+@@ -1795,6 +1805,7 @@ impl ConfigArgs {
+                         && remotely_loaded_gateways.gateways.is_empty()
+                         && fallback.gateways.is_empty()
+                         && !has_cli_gateways
++                        && crate::node::live_mesh_routes::configured_path().is_none()
+                     {
+                         let hint = if remote_fetch_failed {
+                             "Cannot initialize node without gateways. \
+@@ -1818,7 +1829,11 @@ impl ConfigArgs {
+                     }
+                     if remotely_loaded_gateways.gateways.is_empty() && fallback.gateways.is_empty()
+                     {
+-                        tracing::warn!("No gateways file found, initializing disjoint gateway");
++                        if crate::node::live_mesh_routes::configured_path().is_some() {
++                            tracing::info!("No gateways file found; waiting for local mesh routes");
++                        } else {
++                            tracing::warn!("No gateways file found, initializing disjoint gateway");
++                        }
+                     }
+                     Gateways { gateways: vec![] }
+                 }
+diff --git a/crates/core/src/message.rs b/crates/core/src/message.rs
+index 8bb7e8eb336036068d8730d934a7ee8a53e83f5e..7df15891a3da766774f24047a4c9309de809d973 100755
+--- a/crates/core/src/message.rs
++++ b/crates/core/src/message.rs
+@@ -1070,6 +1070,9 @@ pub(crate) enum NodeEvent {
+     /// Drop the given peer connection by socket address. The reason is
+     /// reported on the `disconnect` telemetry event.
+     DropConnection(SocketAddr, crate::tracing::DisconnectReason),
++    /// A locally discovered radio route ended. The event loop rechecks the
++    /// address AND key before closing anything; Internet routes are untouched.
++    DropLocalMeshPeer(PeerKeyLocation),
+     /// Drop a gateway link that bootstrapping CONNECTs found dead, unless
+     /// the gateway is a ring connection by the time the event loop handles
+     /// this. `done` is signalled either way, so the sender can hold its next
+@@ -1235,6 +1238,10 @@ impl std::fmt::Debug for NodeEvent {
+                 .field(addr)
+                 .field(reason)
+                 .finish(),
++            Self::DropLocalMeshPeer(peer) => f
++                .debug_tuple("DropLocalMeshPeer")
++                .field(peer)
++                .finish(),
+             Self::DropStaleGatewayLink { addr, done } => f
+                 .debug_struct("DropStaleGatewayLink")
+                 .field("addr", addr)
+@@ -1489,6 +1496,9 @@ impl Display for NodeEvent {
+             NodeEvent::DropConnection(peer, reason) => {
+                 write!(f, "DropConnection (from {peer}, {reason})")
+             }
++            NodeEvent::DropLocalMeshPeer(peer) => {
++                write!(f, "DropLocalMeshPeer (from {peer})")
++            }
+             NodeEvent::DropStaleGatewayLink { addr, .. } => {
+                 write!(f, "DropStaleGatewayLink (from {addr})")
+             }
+diff --git a/crates/core/src/node.rs b/crates/core/src/node.rs
+index 66673b34499e8ab2f883b5d65fa9bfb5e5f26e06..3d7e7169b744fabbd03b1bafdb7abeb161da7584 100644
+--- a/crates/core/src/node.rs
++++ b/crates/core/src/node.rs
+@@ -118,6 +118,8 @@ pub(crate) use op_state_manager::{
+ };
+ 
+ mod network_bridge;
++pub(crate) mod live_mesh_routes;
++mod live_mesh_driver;
+ // Ghost ring-entry removals (#6666), for the router snapshot and tests.
+ #[cfg(any(test, feature = "testing"))]
+ pub use network_bridge::p2p_protoc::GhostRemovalTotals;
+@@ -1306,7 +1308,7 @@ impl NodeConfig {
+             .map(|node| node.peer_key_location.clone())
+             .collect();
+ 
+-        if !self.is_gateway && gateways.is_empty() {
++        if !self.is_gateway && gateways.is_empty() && live_mesh_routes::configured_path().is_none() {
+             anyhow::bail!(
+                 "At least one remote gateway is required to join an existing network for non-gateway nodes."
+             )
+diff --git a/crates/core/src/node/live_mesh_driver.rs b/crates/core/src/node/live_mesh_driver.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd00bdf5c7a
+--- /dev/null
++++ b/crates/core/src/node/live_mesh_driver.rs
+@@ -0,0 +1,168 @@
++//! Experimental local-only radio route input. It is opt-in via a private file
++//! path inherited from the node launcher; no HTTP/WS management API is exposed.
++use std::collections::BTreeMap;
++use std::io::Read;
++use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Duration;
++
++use tokio::sync::mpsc;
++use tokio::time::Instant;
++
++use super::OpManager;
++use super::live_mesh_routes::{LocalRoute, LocalRoutes, MAX_SNAPSHOT_BYTES};
++use crate::message::{ConnectResult, NodeEvent, Transaction};
++use crate::operations::connect::{ConnectMsg, native::DialTransport};
++use crate::ring::PeerKeyLocation;
++use crate::transport::{NatAttemptOrigin, TransportPublicKey};
++
++const POLL: Duration = Duration::from_secs(2);
++const REFRESH_LEASE: Duration = Duration::from_secs(60);
++const RETRY: Duration = Duration::from_secs(10);
++const RETIRE_LEASE: Duration = Duration::from_secs(60);
++
++fn read_snapshot(path: &Path) -> std::io::Result<Vec<u8>> {
++    let mut data = Vec::new();
++    std::fs::File::open(path)?
++        .take((MAX_SNAPSHOT_BYTES + 1) as u64)
++        .read_to_end(&mut data)?;
++    Ok(data)
++}
++
++fn peer(route: LocalRoute) -> PeerKeyLocation {
++    PeerKeyLocation::new(
++        TransportPublicKey::from_bytes(route.key),
++        SocketAddr::V4(route.remote),
++    )
++}
++
++/// UDP connect alone sends no packets. Require the OS to select the
++/// advertised radio source before giving a private address to the core.
++fn uses_radio_interface(route: LocalRoute) -> bool {
++    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
++        .and_then(|socket| {
++            socket.connect(route.remote)?;
++            socket.local_addr()
++        })
++        .is_ok_and(|addr| addr.ip() == *route.local.ip())
++}
++
++/// Existing native connect and drop events are routed to the normal event loop.
++/// Only the private route catalog changes. No gateways, node configuration,
++/// storage, or global connections are reset.
++pub(super) async fn run(path: PathBuf, manager: Arc<OpManager>) {
++    let own = *manager
++        .ring
++        .connection_manager
++        .own_location()
++        .pub_key()
++        .as_bytes();
++    let mut routes = LocalRoutes::default();
++    let mut last_snapshot = Vec::new();
++    let mut refreshed = manager.ring.time_source.now();
++    let mut retired: BTreeMap<LocalRoute, Instant> = BTreeMap::new();
++    let mut attempts: BTreeMap<LocalRoute, (Instant, mpsc::Receiver<ConnectResult>)> =
++        BTreeMap::new();
++    loop {
++        let now = manager.ring.time_source.now();
++        let file = path.clone();
++        if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || read_snapshot(&file)).await {
++            if bytes != last_snapshot {
++                match routes.replace(&bytes, own) {
++                    Ok(delta) => {
++                        refreshed = now;
++                        for route in delta.removed {
++                            attempts.remove(&route);
++                            retired.insert(route, now);
++                        }
++                        for route in delta.added {
++                            retired.remove(&route);
++                        }
++                        last_snapshot = bytes;
++                    }
++                    Err(error) => tracing::debug!(?error, "Rejected local mesh snapshot"),
++                }
++            }
++        }
++        if now.duration_since(refreshed) >= REFRESH_LEASE {
++            for route in routes.expire() {
++                attempts.remove(&route);
++                retired.insert(route, now);
++            }
++        }
++        // Keep a bounded-duration retirement tombstone to clean up a late
++        // handshake, including one still in flight when discovery removed it.
++        retired.retain(|_, removed| now.duration_since(*removed) < RETIRE_LEASE);
++        for route in retired.keys().copied() {
++            let expected = peer(route);
++            if manager
++                .ring
++                .connection_manager
++                .get_peer_by_addr(SocketAddr::V4(route.remote))
++                .as_ref()
++                == Some(&expected)
++            {
++                let _ = manager.try_notify_node_event(NodeEvent::DropLocalMeshPeer(expected));
++            }
++        }
++        for route in routes.current() {
++            let expected = peer(route);
++            // If the identity already has a live connection (including a
++            // WAN connection), preserve it and do not initiate a duplicate.
++            if manager
++                .ring
++                .connection_manager
++                .get_peer_by_pub_key(expected.pub_key())
++                .is_some()
++            {
++                attempts.remove(&route);
++                continue;
++            }
++            if let Some((started, reply)) = attempts.get_mut(&route) {
++                let _ = reply.try_recv();
++                if now.duration_since(*started) < RETRY {
++                    continue;
++                }
++            }
++            let addr = SocketAddr::V4(route.remote);
++            if manager
++                .ring
++                .connection_manager
++                .has_connection_or_pending(addr)
++            {
++                continue;
++            }
++            if !uses_radio_interface(route) {
++                continue;
++            }
++            // Both discovery participants publish reciprocal routes. Register
++            // the expected key before asking the ordinary UDP transport to dial.
++            if manager
++                .try_notify_node_event(NodeEvent::ExpectPeerConnection {
++                    addr,
++                    peer_key: expected.pub_key().clone(),
++                })
++                .is_err()
++            {
++                continue;
++            }
++            let (callback, reply) = mpsc::channel(1);
++            if manager
++                .try_notify_node_event(NodeEvent::ConnectPeer {
++                    peer: expected,
++                    tx: Transaction::new::<ConnectMsg>(),
++                    callback,
++                    is_gw: false,
++                    origin: NatAttemptOrigin::RingPeerNoTransport,
++                    transport: DialTransport::Udp,
++                })
++                .is_ok()
++            {
++                attempts.insert(route, (now, reply));
++            }
++        }
++        // External OS file input is not enabled in deterministic simulations.
++        tokio::time::sleep(POLL).await;
++    }
++}
+diff --git a/crates/core/src/node/live_mesh_routes.rs b/crates/core/src/node/live_mesh_routes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e868597a8
+--- /dev/null
++++ b/crates/core/src/node/live_mesh_routes.rs
+@@ -0,0 +1,348 @@
++//! An opt-in, bounded catalog for local radio routes. A snapshot belongs to the
++//! Android discovery session, not the Internet gateway list. This module is
++//! deliberately independent of the node lifecycle and of transport I/O.
++use std::collections::{BTreeMap, BTreeSet};
++use std::io::Read;
++use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
++use std::path::{Path, PathBuf};
++
++pub(crate) const MAX_ROUTES: usize = 5;
++pub(crate) const MAX_SNAPSHOT_BYTES: usize = 1024;
++
++/// Only an explicit trusted-launcher opt-in to an existing regular file
++/// permits seedless startup. Normal Freenet startup policy is unchanged.
++pub(crate) fn configured_path() -> Option<PathBuf> {
++    let path = PathBuf::from(std::env::var_os("FREENET_LOCAL_MESH_ROUTES")?);
++    valid_opt_in(&path).then_some(path)
++}
++
++fn valid_opt_in(path: &Path) -> bool {
++    if !path.is_absolute() || !path.metadata().is_ok_and(|metadata| metadata.is_file()) {
++        return false;
++    }
++    let Ok(file) = std::fs::File::open(path) else {
++        return false;
++    };
++    let mut bytes = Vec::new();
++    if file
++        .take((MAX_SNAPSHOT_BYTES + 1) as u64)
++        .read_to_end(&mut bytes)
++        .is_err()
++        || bytes.len() > MAX_SNAPSHOT_BYTES
++    {
++        return false;
++    }
++    std::str::from_utf8(&bytes)
++        .ok()
++        .and_then(|text| text.lines().next())
++        .and_then(|line| line.strip_prefix("fmesh1 "))
++        .is_some_and(|revision| revision.parse::<u64>().is_ok())
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
++pub(crate) struct LocalRoute {
++    pub(crate) local: SocketAddrV4,
++    pub(crate) remote: SocketAddrV4,
++    pub(crate) key: [u8; 32],
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub(crate) enum RouteError {
++    Oversize,
++    InvalidHeader,
++    InvalidEndpoint,
++    InvalidKey,
++    Duplicate,
++    TooMany,
++    Stale,
++}
++
++#[derive(Debug, Eq, PartialEq)]
++pub(crate) struct RouteDelta {
++    pub(crate) added: Vec<LocalRoute>,
++    pub(crate) removed: Vec<LocalRoute>,
++}
++
++#[derive(Default)]
++pub(crate) struct LocalRoutes {
++    revision: Option<u64>,
++    routes: BTreeMap<[u8; 32], LocalRoute>,
++}
++
++impl LocalRoutes {
++    pub(crate) fn current(&self) -> impl Iterator<Item = LocalRoute> + '_ {
++        self.routes.values().copied()
++    }
++
++    /// The publisher stopped refreshing its private control snapshot. Retain
++    /// the revision floor so stale bytes cannot resurrect an expired route.
++    pub(crate) fn expire(&mut self) -> Vec<LocalRoute> {
++        std::mem::take(&mut self.routes).into_values().collect()
++    }
++
++    /// Parse and validate the entire snapshot before changing any live state.
++    /// The app writes atomically, and advances revisions on changes and lease renewals.
++    /// A malformed, stale or duplicate snapshot never drops an existing route.
++    pub(crate) fn replace(
++        &mut self,
++        bytes: &[u8],
++        own_key: [u8; 32],
++    ) -> Result<RouteDelta, RouteError> {
++        let (revision, next) = parse(bytes, own_key)?;
++        if let Some(old_revision) = self.revision {
++            if revision < old_revision || (revision == old_revision && next != self.routes) {
++                return Err(RouteError::Stale);
++            }
++        }
++        let added = next
++            .values()
++            .filter(|route| self.routes.get(&route.key) != Some(*route))
++            .copied()
++            .collect();
++        let removed = self
++            .routes
++            .values()
++            .filter(|route| next.get(&route.key) != Some(*route))
++            .copied()
++            .collect();
++        self.revision = Some(revision);
++        self.routes = next;
++        Ok(RouteDelta { added, removed })
++    }
++}
++
++/// Event-loop guard: a stale removal cannot close a WAN route, another key,
++/// or an unknown connection at a reused private address.
++pub(crate) fn may_drop(addr: SocketAddr, expected: &[u8; 32], actual: Option<&[u8; 32]>) -> bool {
++    matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()) && actual == Some(expected)
++}
++
++fn parse(
++    bytes: &[u8],
++    own_key: [u8; 32],
++) -> Result<(u64, BTreeMap<[u8; 32], LocalRoute>), RouteError> {
++    if bytes.len() > MAX_SNAPSHOT_BYTES {
++        return Err(RouteError::Oversize);
++    }
++    let text = std::str::from_utf8(bytes).map_err(|_| RouteError::InvalidHeader)?;
++    let mut lines = text.lines();
++    let revision = lines
++        .next()
++        .and_then(|header| header.strip_prefix("fmesh1 "))
++        .and_then(|value| value.parse::<u64>().ok())
++        .ok_or(RouteError::InvalidHeader)?;
++    let mut routes = BTreeMap::new();
++    let mut endpoints = BTreeSet::new();
++    for line in lines {
++        if routes.len() == MAX_ROUTES {
++            return Err(RouteError::TooMany);
++        }
++        let mut fields = line.split_ascii_whitespace();
++        let local = endpoint(fields.next())?;
++        let remote = endpoint(fields.next())?;
++        let key = key_bytes(fields.next().ok_or(RouteError::InvalidKey)?)?;
++        if fields.next().is_some() || local.ip() == remote.ip() || key == own_key {
++            return Err(RouteError::InvalidEndpoint);
++        }
++        if key == [0; 32] {
++            return Err(RouteError::InvalidKey);
++        }
++        if !endpoints.insert(remote) || routes.contains_key(&key) {
++            return Err(RouteError::Duplicate);
++        }
++        routes.insert(key, LocalRoute { local, remote, key });
++    }
++    Ok((revision, routes))
++}
++
++fn endpoint(value: Option<&str>) -> Result<SocketAddrV4, RouteError> {
++    let addr = value
++        .and_then(|s| s.parse::<SocketAddrV4>().ok())
++        .ok_or(RouteError::InvalidEndpoint)?;
++    if !addr.ip().is_private() || addr.ip() == &Ipv4Addr::UNSPECIFIED || addr.port() < 1024 {
++        return Err(RouteError::InvalidEndpoint);
++    }
++    // Android's group binding additionally validates the real interface subnet.
++    Ok(addr)
++}
++
++fn key_bytes(hex: &str) -> Result<[u8; 32], RouteError> {
++    if hex.len() != 64 || !hex.is_ascii() {
++        return Err(RouteError::InvalidKey);
++    }
++    let mut key = [0; 32];
++    for (index, value) in key.iter_mut().enumerate() {
++        *value = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
++            .map_err(|_| RouteError::InvalidKey)?;
++    }
++    Ok(key)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn seedless_opt_in_requires_initialized_absolute_file() {
++        let path =
++            std::env::temp_dir().join(format!("freenet-route-opt-in-{}.test", std::process::id()));
++        std::fs::write(&path, b"fmesh1 0\n").unwrap();
++        assert!(valid_opt_in(&path));
++        std::fs::write(&path, b"not a route file").unwrap();
++        assert!(!valid_opt_in(&path));
++        std::fs::remove_file(&path).unwrap();
++        assert!(!valid_opt_in(&path));
++        assert!(!valid_opt_in(Path::new("relative-routes")));
++        assert!(!valid_opt_in(&std::env::temp_dir()));
++    }
++
++    fn entry(last: u8, key: u8) -> String {
++        format!(
++            "192.168.49.1:42924 192.168.49.{last}:56660 {}\n",
++            format!("{key:02x}").repeat(32)
++        )
++    }
++
++    #[test]
++    fn remove_one_route_without_touching_the_other_route_or_wan() {
++        let mut catalog = LocalRoutes::default();
++        let a = entry(2, 1);
++        let b = entry(3, 2);
++        let first = catalog
++            .replace(format!("fmesh1 1\n{a}{b}").as_bytes(), [9; 32])
++            .unwrap();
++        assert_eq!(first.added.len(), 2);
++        assert!(first.removed.is_empty());
++        let change = catalog
++            .replace(format!("fmesh1 2\n{b}").as_bytes(), [9; 32])
++            .unwrap();
++        assert_eq!(change.removed, vec![first.added[0]]);
++        assert!(change.added.is_empty());
++        let repeated = catalog
++            .replace(format!("fmesh1 2\n{b}").as_bytes(), [9; 32])
++            .unwrap();
++        assert!(repeated.added.is_empty() && repeated.removed.is_empty());
++        // There is no operation for a public or non-mesh connection in this catalog.
++        let final_change = catalog.replace(b"fmesh1 3\n", [9; 32]).unwrap();
++        assert_eq!(final_change.removed, vec![first.added[1]]);
++    }
++
++    #[test]
++    fn malformed_or_stale_snapshot_preserves_routes() {
++        let mut catalog = LocalRoutes::default();
++        let a = entry(2, 1);
++        catalog
++            .replace(format!("fmesh1 2\n{a}").as_bytes(), [9; 32])
++            .unwrap();
++        assert_eq!(
++            catalog.replace(b"fmesh1 1\n", [9; 32]),
++            Err(RouteError::Stale)
++        );
++        assert_eq!(
++            catalog.replace(b"fmesh1 2\n", [9; 32]),
++            Err(RouteError::Stale)
++        );
++        assert_eq!(
++            catalog.replace(b"fmesh1 3\ninvalid", [9; 32]),
++            Err(RouteError::InvalidEndpoint)
++        );
++        assert_eq!(
++            catalog
++                .replace(b"fmesh1 3\n", [9; 32])
++                .unwrap()
++                .removed
++                .len(),
++            1
++        );
++    }
++
++    #[test]
++    fn expired_snapshot_requires_a_fresh_revision() {
++        let mut catalog = LocalRoutes::default();
++        let a = entry(2, 1);
++        let original = format!("fmesh1 1\n{a}");
++        catalog.replace(original.as_bytes(), [9; 32]).unwrap();
++        assert_eq!(catalog.current().count(), 1);
++        assert_eq!(catalog.expire().len(), 1);
++        assert_eq!(catalog.current().count(), 0);
++        assert_eq!(
++            catalog.replace(original.as_bytes(), [9; 32]),
++            Err(RouteError::Stale)
++        );
++        assert_eq!(
++            catalog
++                .replace(format!("fmesh1 2\n{a}").as_bytes(), [9; 32])
++                .unwrap()
++                .added
++                .len(),
++            1
++        );
++    }
++
++    #[test]
++    fn rejects_public_loopback_and_duplicate_endpoints() {
++        let mut catalog = LocalRoutes::default();
++        let key = "01".repeat(32);
++        for remote in ["8.8.8.8:56660", "127.0.0.1:56660", "192.168.49.2:80"] {
++            let snapshot = format!("fmesh1 1\n192.168.49.1:42924 {remote} {key}\n");
++            assert_eq!(
++                catalog.replace(snapshot.as_bytes(), [9; 32]),
++                Err(RouteError::InvalidEndpoint)
++            );
++        }
++        let a = entry(2, 1);
++        let b = entry(2, 2);
++        assert_eq!(
++            catalog.replace(format!("fmesh1 1\n{a}{b}").as_bytes(), [9; 32]),
++            Err(RouteError::Duplicate)
++        );
++        assert_eq!(
++            catalog.replace(format!("fmesh1 1\n{a}").as_bytes(), [1; 32]),
++            Err(RouteError::InvalidEndpoint)
++        );
++    }
++
++    #[test]
++    fn late_removal_does_not_close_wan_or_replacement_identity() {
++        let key = [1; 32];
++        assert!(!may_drop(
++            "8.8.8.8:56660".parse().unwrap(),
++            &key,
++            Some(&key)
++        ));
++        assert!(!may_drop(
++            "192.168.49.2:56660".parse().unwrap(),
++            &key,
++            Some(&[2; 32])
++        ));
++        assert!(!may_drop("192.168.49.2:56660".parse().unwrap(), &key, None));
++        assert!(may_drop(
++            "192.168.49.2:56660".parse().unwrap(),
++            &key,
++            Some(&key)
++        ));
++    }
++
++    #[test]
++    fn bounds_routes_and_snapshot_size() {
++        let mut catalog = LocalRoutes::default();
++        let five = (2..7).map(|n| entry(n, n)).collect::<String>();
++        assert_eq!(
++            catalog
++                .replace(format!("fmesh1 1\n{five}").as_bytes(), [9; 32])
++                .unwrap()
++                .added
++                .len(),
++            MAX_ROUTES
++        );
++        let six = five + &entry(8, 8);
++        assert_eq!(
++            catalog.replace(format!("fmesh1 2\n{six}").as_bytes(), [9; 32]),
++            Err(RouteError::TooMany)
++        );
++        assert_eq!(
++            catalog.replace(&vec![b'x'; MAX_SNAPSHOT_BYTES + 1], [9; 32]),
++            Err(RouteError::Oversize)
++        );
++    }
++}
+diff --git a/crates/core/src/node/network_bridge/p2p_protoc.rs b/crates/core/src/node/network_bridge/p2p_protoc.rs
+index efce12fbce3c9942ef272d32789d80cffacdd6fe..e6610ba3ebe11e5499629e4eef5467709cf6fb7a 100755
+--- a/crates/core/src/node/network_bridge/p2p_protoc.rs
++++ b/crates/core/src/node/network_bridge/p2p_protoc.rs
+@@ -3077,6 +3077,24 @@ impl P2pConnManager {
+                                     );
+                                 }
+                             }
++                            NodeEvent::DropLocalMeshPeer(peer) => {
++                                if let Some(addr) = peer.socket_addr() {
++                                    let matches = crate::node::live_mesh_routes::may_drop(
++                                        addr,
++                                        peer.pub_key().as_bytes(),
++                                        ctx.connections.get(&addr)
++                                            .and_then(|entry| entry.pub_key())
++                                            .map(|key| key.as_bytes()),
++                                    );
++                                    if matches {
++                                        ctx.drop_connection_by_addr(
++                                            addr, &handshake_cmd_sender,
++                                            crate::tracing::DisconnectReason::Explicit("local_mesh_route_ended".into()),
++                                            &mut state,
++                                        ).await;
++                                    }
++                                }
++                            }
+                             NodeEvent::DropStaleGatewayLink { addr, done } => {
+                                 // Checked here, not only by the sender: the
+                                 // gateway may have become a ring connection
+diff --git a/crates/core/src/node/p2p_impl.rs b/crates/core/src/node/p2p_impl.rs
+index c68e32174554dbcd6e237b953a786489bae7593e..3508078bccced118ad57a42d1517d2f3ccdd8a73 100644
+--- a/crates/core/src/node/p2p_impl.rs
++++ b/crates/core/src/node/p2p_impl.rs
+@@ -723,7 +723,12 @@ impl NodeP2P {
+             );
+         }
+ 
+-        if self.should_try_connect {
++        // A seedless local-mesh client waits for its private route publisher,
++        // rather than creating a gateway role or spinning the bootstrap loop.
++        let mesh_path = super::live_mesh_routes::configured_path();
++        let try_bootstrap = self.should_try_connect
++            && (!self.conn_manager.gateways.is_empty() || mesh_path.is_none());
++        if try_bootstrap {
+             let join_handle = connect::initial_join_procedure(
+                 self.op_manager.clone(),
+                 &self.conn_manager.gateways,
+@@ -750,7 +755,7 @@ impl NodeP2P {
+         // Spawn aggressive connection task to run concurrently with event listener.
+         // This is needed because connection handshakes are processed by the event
+         // listener, so we can't block waiting for connections before it starts.
+-        if self.should_try_connect {
++        if try_bootstrap {
+             let op_manager = self.op_manager.clone();
+             let min_connections = op_manager.ring.connection_manager.min_connections;
+             let aggressive_conn_task = GlobalExecutor::spawn(async move {
+@@ -759,6 +764,14 @@ impl NodeP2P {
+             teardown.track(aggressive_conn_task.abort_handle());
+         }
+ 
++        // Experimental, opt-in private launcher-to-core route updates. Track
++        // the task in the same shutdown guard as the native connection loops.
++        if let Some(path) = mesh_path {
++            let manager = self.op_manager.clone();
++            let task = GlobalExecutor::spawn(super::live_mesh_driver::run(path, manager));
++            teardown.track(task.abort_handle());
++        }
++
+         let f = self.conn_manager.run_event_listener(
+             self.op_manager.clone(),
+             self.client_wait_for_transaction,
+diff --git a/docs/architecture/transport/local-mesh-route-lab.md b/docs/architecture/transport/local-mesh-route-lab.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b10f3cd7ed2a65f83c9023b3563528c4bb8c347b
+--- /dev/null
++++ b/docs/architecture/transport/local-mesh-route-lab.md
+@@ -0,0 +1,111 @@
++# Local mesh routes: native integration lab
++
++Status: experimental branch; native Docker continuity gate passed on December
++31, 2026. No production or Android deployment. This work
++preserves the tested Android 0.12 build and the upstream v1.0.2 baseline.
++
++## Goal
++
++The existing Android fork invokes one native Freenet process, but changing a
++mesh route changes its launch arguments. The entire native node is then stopped
++and restarted, including its WAN connections. This is the behavior observed
++when the offline Samsung left the TCL's group.
++
++The native core should stay running. Android's platform-specific Wi-Fi Direct
++discovery and authenticated radio exchange are retained; the Rust core owns
++actual Freenet connections and routing, including loss and reconnect.
++
++```mermaid
++flowchart LR
++  A[Android radio discovery and signed round trip] --> B[Private local route snapshot]
++  B --> C[Rust route catalog and live connection requests]
++  C --> D[One Freenet native connection manager]
++  W[Ordinary WAN bootstrap and peers] --> D
++  D --> E[Contract store and client API]
++```
++
++## Native proof
++
++- Opt-in file input, `FREENET_LOCAL_MESH_ROUTES`, from a trusted local launcher.
++  No new dashboard endpoint, network-management API, VPN or general IP relay.
++  Initialize the absolute app-private regular file with `fmesh1 0` before
++  starting the process. Only this explicitly initialized opt-in permits a
++  seedless non-gateway to start and wait for nearby routes. Ordinary startup
++  retains the upstream gateway requirement. A seedless mesh process skips
++  the futile initial gateway bootstrap loop, without claiming a public IP
++  or changing its gateway role.
++  Under `--skip-load-from-network`, the opted-in launcher supplies only the
++  currently permitted public seeds via explicit arguments. Without them,
++  the existing on-disk gateway cache is ignored, not deleted or rewritten.
++- A bounded snapshot contains a revision and at most five
++  `local-ip:port remote-ip:port key-hex` lines. The launcher must atomically
++  publish a new revision on route change and periodically renew the revision
++  while signed radio round trips succeed. The core validates IPv4 private
++  endpoints, key formatting, duplicates and bounds; rejects malformed or stale
++  snapshots without altering existing routes; and requires a selected OS route
++  whose source address matches the local radio address.
++- The native event loop handles expected inbound and outbound connections using
++  existing Freenet transport events. No dynamic change to public bootstrap
++  addresses is needed for this initial proof. Removal rechecks both peer key
++  and private address at the event loop and uses existing single-connection
++  cleanup. It never invokes a whole-node disconnect.
++- A 60 second publisher lease and retirement window bound abandoned route
++  state and late handshakes. A new snapshot revision is required after expiry.
++- Do not pin a peer outside normal capacity limits. Do not replace a working
++  WAN connection to the same identity merely because a nearby advertisement
++  becomes visible.
++
++## Required integration gates
++
++1. Compile the Rust core and unit tests. The route catalog can also be exercised
++   independently using `rustc --test`.
++2. Backend: start three isolated nodes with real transport sockets and a
++   harmless fresh contract. Establish the middle node's upstream connection
++   first, inject reciprocal private mesh route snapshots, fetch through the
++   middle, delete only the mesh routes, and confirm the middle's original
++   process and exact upstream connection instance survive. Keep fresh
++   upstream requests running across the transition; a matching peer count
++   alone cannot rule out silent reconnection. With the mesh down and direct
++   end-to-end reachability blocked, assert that the offline node cannot fetch
++   an unpublished-to-it fresh contract; re-add the mesh peer and verify that
++   the same contract can be fetched correctly. Do not use a cached game load
++   as a transport test.
++3. Include negatives for stale/invalid snapshots, an absent publisher,
++   duplicate identities, removing one of several routes, and disconnect during
++   an in-flight native dial. Check native topology and privacy invariants
++   with the separate private-route scope.
++4. Only after the backend passes: adapt the Android launcher to publish the
++   private snapshots, preserve the existing node identity and storage, and
++   replace topology-driven restart with live route changes. WAN eligibility,
++   data/thermal/battery policy, offline startup and group teardown remain
++   explicit constraints; they are not replaced by the route catalog. The
++   current prebuilt binary cannot implement this new input. Build a new ARM64
++   executable with the pinned NDK and target before creating a test APK. The
++   upstream JNI shared library is not the spawned executable. Verify the
++   exact packaged executable's SHA-256 and source commit, ELF LOAD alignment
++   and APK alignment, and confirm that the child process starts the local
++   dashboard; compile-check and APK installation alone are insufficient.
++5. Test actual Android Wi-Fi Direct on both previously used phones, including
++   WAN-to-radio and radio-to-WAN transitions, screen lock, and real contract
++   traffic. No claim of a working native Android integration until this passes.
++
++Merely compiling the catalog or accepting a TCP radio invitation is not
++proof that native route updates work. Avoid changing or distributing 0.12
++while this lab is in progress.
++
++## Verified native result (2026-12-31)
++
++`scripts/live-mesh-docker-test.cjs` ran three full Freenet processes on two
++internal-only Docker bridges using Rust 1.100.1. The offline non-gateway
++started without bootstrap seeds or a public address, then received its first
++fresh contract through the dual-link node. Clearing reciprocal route snapshots
++removed only the radio peer; after disconnecting that bridge, a different
++fresh contract could not be retrieved by the offline node (its own API was
++still running). Reattaching the bridge and republishing routes restored
++retrieval. Fresh upstream traffic succeeded across churn, and the dual-link
++node retained its process start marker and the same original upstream
++connection ID, with no intervening upstream lifecycle events. The runner
++exited successfully and removed only its three nodes and two internal networks.
++Seven independent catalog/startup tests also passed. This proves native
++connection continuity, not Wi-Fi radio performance, battery life, multi-hop
++phone routing, or the Android integration.
+diff --git a/scripts/live-mesh-docker-test.cjs b/scripts/live-mesh-docker-test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e4007c80fe7574494a8e51c71f61062e6c625c2
+--- /dev/null
++++ b/scripts/live-mesh-docker-test.cjs
+@@ -0,0 +1,210 @@
++// Three actual native processes on two isolated Docker bridges. This is a
++// transport/lifecycle regression, not a Wi-Fi radio or throughput benchmark.
++// No ports are published, no host routing/firewall changes are made.
++const { execFile } = require('node:child_process');
++const { promisify } = require('node:util');
++const { generateKeyPairSync, randomBytes } = require('node:crypto');
++const fs = require('node:fs');
++const path = require('node:path');
++const exec = promisify(execFile);
++const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
++const image = 'rust@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d';
++const volume = process.env.FREENET_MESH_TEST_VOLUME;
++const wasm = process.env.FREENET_TEST_CONTRACT_WASM;
++if (!volume || !wasm || !fs.existsSync(wasm)) throw Error('Set test volume and harmless contract WASM');
++const run = 'fmesh-' + randomBytes(4).toString('hex');
++const output = path.join(__dirname, '..', '..', 'mesh-docker-results', run);
++fs.mkdirSync(output, { recursive: true });
++const networks = [], containers = [];
++const wan = run + '-wan', mesh = run + '-radio';
++const port = 31337, api = 7509;
++const freshId = () => randomBytes(8).toString('hex');
++let renewTimer = null, pendingRenew = Promise.resolve(), renewError = null;
++
++async function docker(args, timeout = 30000) {
++  const r = await exec('docker', ['--context', 'desktop-linux', ...args], {
++    windowsHide: true, encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024,
++  });
++  return r.stdout.trim();
++}
++const inside = (node, args, timeout) => docker(['exec', node.name, ...args], timeout);
++function identity(label, ip, radio) {
++  const jwk = generateKeyPairSync('x25519').privateKey.export({ format: 'jwk' });
++  return { name: `${run}-${label}`, label, ip, radio,
++    key: Buffer.from(jwk.d, 'base64url').toString('hex'),
++    pub: Buffer.from(jwk.x, 'base64url').toString('hex'), revision: 0 };
++}
++const a = identity('upstream', '172.30.184.10');
++const b = identity('dual', '172.30.184.11', '172.30.185.11');
++const c = identity('offline', '172.30.185.12', '172.30.185.12');
++
++async function makeNetwork(name, subnet) {
++  await docker(['network', 'create', '--internal', '--driver', 'bridge', '--subnet', subnet, name]);
++  networks.push(name);
++}
++async function container(n, net) {
++  await docker(['run', '-d', '--name', n.name, '--network', net, '--ip', n.ip,
++    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--cpus', '1', '--memory', '1500m',
++    '--mount', `type=volume,source=${volume},target=/build,readonly`,
++    '--mount', `type=bind,source=${wasm},target=/test-contract.wasm,readonly`,
++    image, 'sleep', 'infinity']);
++  containers.push(n);
++  await inside(n, ['sh', '-c', 'mkdir -p /state/cfg /state/data /state/logs; umask 077; printf %s "$1" > /state/transport.hex', 'sh', n.key]);
++}
++async function publishRoutes(n, other = null) {
++  const record = `fmesh1 ${++n.revision}\n` + (other ? `${n.radio}:${port} ${other.radio}:${port} ${other.pub}\n` : '');
++  await inside(n, ['sh', '-c', 'umask 077; printf %s "$1" >/state/routes.tmp; mv -f /state/routes.tmp /state/routes', 'sh', record]);
++}
++async function activateRoutes() {
++  await Promise.all([publishRoutes(b, c), publishRoutes(c, b)]);
++  renewTimer = setInterval(() => {
++    // Serialize renewals, and drain one in flight before publishing removal.
++    pendingRenew = pendingRenew.then(() => Promise.all([publishRoutes(b, c), publishRoutes(c, b)]))
++      .catch(err => { renewError = err; });
++  }, 15000);
++}
++async function stopRenewal() {
++  clearInterval(renewTimer); renewTimer = null;
++  await pendingRenew;
++  if (renewError) throw Error('Route lease renewal failed');
++}
++async function start(n, extra) {
++  await docker(['exec', '-d', '-e', 'FREENET_LOCAL_MESH_ROUTES=/state/routes', n.name,
++    'sh', '-c', 'echo $$ >/state/node.pid; exec "$@" >/state/node.log 2>&1', 'sh',
++    '/build/bin/freenet', 'network', '--config-dir', '/state/cfg', '--data-dir', '/state/data',
++    '--log-dir', '/state/logs', '--ws-api-address', '127.0.0.1', '--ws-api-port', String(api),
++    '--network-address', '0.0.0.0', '--network-port', String(port), '--transport-keypair', '/state/transport.hex',
++    '--skip-load-from-network', '--disable-auto-update', '--telemetry-enabled=false', '--otel-telemetry-enabled=false',
++    '--min-number-of-connections', '1', '--max-number-of-connections', '3', '--total-bandwidth-limit', '262144',
++    '--max-hosting-disk', '536870912', '--max-blocking-threads', '4', '--shutdown-drain-secs', '0', '--log-level', 'debug',
++    ...extra]);
++}
++async function dashboard(n) {
++  try { return await inside(n, ['curl', '-fsS', '--max-time', '2', `http://127.0.0.1:${api}/`]); }
++  catch { return null; }
++}
++async function peers(n) {
++  const page = await dashboard(n);
++  return page === null ? -1 : (page.match(/class="peer-row"/g) || []).length;
++}
++async function until(check, reason, ms = 90000) {
++  const deadline = Date.now() + ms;
++  while (Date.now() < deadline) { if (await check()) return; await delay(750); }
++  throw Error(reason);
++}
++async function processMarker(n) {
++  return inside(n, ['sh', '-c', 'p=$(cat /state/node.pid); test -d /proc/$p; printf "%s " "$p"; awk "{print \\$22}" /proc/$p/stat']);
++}
++async function log(n) {
++  // Noninteractive Freenet sends lifecycle events to its hourly main log,
++  // not the child's stdout. Read only the generated main files in order;
++  // include startup stderr but exclude duplicate error-log copies.
++  return inside(n, ['sh', '-c', 'cat /state/node.log; find /state/logs -type f -name "freenet.[0-9]*.log" -print0 | sort -z | xargs -0 -r cat']);
++}
++function upstreamEvents(logText) {
++  const addr = `${a.ip}:${port}`;
++  return logText.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)
++    .filter(line => line.includes(addr) && /CONN_TRACK.*INSERT|Removing connection from tracking map|Transport connection closed|connection_id.*(?:promot|replac)|Native connection.*(?:promot|replac)/i.test(line));
++}
++function requireSameWan(before, after) {
++  if (!before.some(line => /CONN_TRACK.*INSERT/.test(line))) throw Error('No upstream connection ID captured; cannot prove continuity');
++  if (JSON.stringify(before) !== JSON.stringify(after)) throw Error('Upstream transport lifecycle changed during local route churn');
++}
++async function fdev(n, args, timeout = 90000) {
++  const cfg = '/state/fdev-' + freshId();
++  await inside(n, ['mkdir', '-p', cfg]);
++  return inside(n, ['/build/bin/fdev', '--config-dir', cfg, '--data-dir', cfg, '--log-dir', cfg, '-p', String(api), ...args], timeout);
++}
++async function freshContract() {
++  const id = freshId(), params = `/state/params-${id}.bin`, state = `/state/state-${id}.json`;
++  await inside(a, ['sh', '-c', 'printf %s "$1" | base64 -d >"$2"; printf "{}" >"$3"', 'sh', randomBytes(32).toString('base64'), params, state]);
++  const result = await fdev(a, ['get-contract-id', '--code', '/test-contract.wasm', '--parameters', params]);
++  const key = result.match(/(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{43,44}(?![1-9A-HJ-NP-Za-km-z])/g)?.at(-1);
++  if (!key) throw Error('No contract key');
++  await fdev(a, ['publish', '--code', '/test-contract.wasm', '--parameters', params, '--timeout', '60', 'contract', '--state', state]);
++  return key;
++}
++async function fetchContract(n, key, seconds = 60) {
++  const file = '/state/result-' + freshId() + '.json';
++  await fdev(n, ['execute', 'get', '--timeout', String(seconds), '-o', file, key], (seconds + 15) * 1000);
++  if ((await inside(n, ['cat', file])).trim() !== '{}') throw Error('State mismatch');
++}
++async function negativeFetch(n, key) {
++  try { await fetchContract(n, key, 5); }
++  catch (err) {
++    if (!(await dashboard(n))) throw Error('Negative fetch was not meaningful: node API failed');
++    if (err.message === 'State mismatch') throw err;
++    const detail = [err.stderr, err.stdout, err.message].filter(Boolean).join(' ');
++    if (!/timeout|timed out|not found|not available|no (?:connected )?peers|not connected|no route|could not find|failed to get/i.test(detail))
++      throw Error('Unexpected failure during the negative fetch; inspect the test output');
++    console.log('PASS radio-isolated node could not fetch the fresh contract while its own API remained live.');
++    return;
++  }
++  throw Error('Unexpected network retrieval while radio disconnected');
++}
++
++(async () => {
++  await makeNetwork(wan, '172.30.184.0/24');
++  await makeNetwork(mesh, '172.30.185.0/24');
++  await container(a, wan); await container(b, wan); await container(c, mesh);
++  await docker(['network', 'connect', '--ip', b.radio, mesh, b.name]);
++  await publishRoutes(a); await publishRoutes(b); await publishRoutes(c);
++  await start(a, ['--is-gateway', '--public-network-address', a.ip, '--public-network-port', String(port), '--blocked-addresses', `${c.ip}:${port}`]);
++  await until(async () => await peers(a) >= 0, 'Upstream API did not start');
++  await start(b, ['--gateway', `${a.ip}:${port},${a.pub}`]);
++  await until(async () => await peers(a) === 1 && await peers(b) === 1, 'Stable upstream peer did not form');
++  // Mesh mode must allow a cold offline non-gateway node to wait for routes,
++  // without inventing a public identity or advertising a local address.
++  // A stale cache must not supply unapproved WAN routes or block startup.
++  const stale = 'stale test cache, intentionally not valid TOML';
++  await inside(c, ['sh', '-c', 'printf %s "$1" >/state/cfg/gateways.toml', 'sh', stale]);
++  await start(c, ['--blocked-addresses', `${a.ip}:${port}`]);
++  await until(async () => await peers(c) === 0, 'Disconnected offline node did not start');
++  if (await inside(c, ['cat', '/state/cfg/gateways.toml']) !== stale) throw Error('Seedless start modified saved gateway cache');
++  console.log('PASS seedless offline start ignored and preserved stale saved bootstrap cache.');
++  await delay(8000);
++  const marker = await processMarker(b), initial = upstreamEvents(await log(b));
++  requireSameWan(initial, initial);
++  console.log('PASS upstream native connection ID captured before any local route exists.');
++  await activateRoutes();
++  await until(async () => await peers(a) === 1 && await peers(b) === 2 && await peers(c) === 1, 'Live reciprocal route did not form');
++  await fetchContract(c, await freshContract());
++  console.log('PASS fresh contract crossed two real isolated bridges without restarting the dual-link node.');
++  if (await processMarker(b) !== marker) throw Error('Native process restarted');
++  requireSameWan(initial, upstreamEvents(await log(b)));
++  const duringChurn = (async () => { const key = await freshContract(); await fetchContract(b, key); return null; })()
++    .catch(err => err);
++  await stopRenewal();
++  await publishRoutes(b); await publishRoutes(c);
++  await until(async () => await peers(b) === 1 && await peers(c) === 0, 'Empty snapshot did not retire only the mesh connection', 25000);
++  await docker(['network', 'disconnect', mesh, c.name]);
++  const churnError = await duringChurn;
++  if (churnError) throw churnError;
++  const fresh = await freshContract();
++  await negativeFetch(c, fresh);
++  if (await processMarker(b) !== marker) throw Error('Native process restarted');
++  requireSameWan(initial, upstreamEvents(await log(b)));
++  console.log('PASS same upstream connection ID and native process survived removal; fresh upstream traffic succeeded.');
++  await docker(['network', 'connect', '--ip', c.radio, mesh, c.name]);
++  await activateRoutes();
++  await until(async () => await peers(a) === 1 && await peers(b) === 2 && await peers(c) === 1, 'Mesh route did not rejoin');
++  await fetchContract(c, fresh);
++  await stopRenewal();
++  if (await processMarker(b) !== marker) throw Error('Native process restarted');
++  requireSameWan(initial, upstreamEvents(await log(b)));
++  console.log('PASS rejoined node fetched the previously unreachable fresh contract; original upstream connection unchanged.');
++})().catch(err => {
++  console.error('FAIL:', String(err.message).replace(/\b[0-9a-f]{64}\b/gi, '[test-key]').slice(0, 800));
++  process.exitCode = 1;
++}).finally(async () => {
++  try { await stopRenewal(); } catch { process.exitCode = 1; }
++  // Collect only generated test logs, then remove only our named fixtures.
++  for (const n of containers) {
++    try { fs.writeFileSync(path.join(output, n.label + '.log'), await log(n)); } catch {}
++    try { await docker(['rm', '-f', n.name]); } catch (err) { console.error('Test container cleanup failed:', n.name); process.exitCode = 1; }
++  }
++  for (const net of networks.reverse()) {
++    try { await docker(['network', 'rm', net]); } catch (err) { console.error('Test network cleanup failed:', net); process.exitCode = 1; }
++  }
++  console.log('Test logs:', output, '; unrelated containers untouched.');
++});

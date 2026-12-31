@@ -1,9 +1,43 @@
+import java.security.MessageDigest
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.TaskAction
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+abstract class VerifyLiveMeshExecutable : DefaultTask() {
+    @get:InputFile abstract val executable: RegularFileProperty
+    @get:Input abstract val expectedSha256: Property<String>
+
+    @TaskAction fun verify() {
+        val digest = MessageDigest.getInstance("SHA-256")
+        executable.get().asFile.inputStream().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        require(actual.equals(expectedSha256.get(), ignoreCase = true)) { "Custom core executable hash mismatch" }
+    }
+}
+
 val releaseKeystorePath = System.getenv("RELEASE_KEYSTORE_PATH")
+val liveMeshCore = (project.findProperty("liveMeshCore") as String?)?.toBoolean() ?: false
+val liveCoreHash = project.findProperty("liveCoreSha256") as String?
+if (liveMeshCore) {
+    require((project.findProperty("prebuiltNode") as String?)?.toBoolean() == true) { "Live mesh requires the native executable backend" }
+    require(project.findProperty("abis") == "arm64-v8a") { "The live mesh candidate is ARM64 only" }
+    require(liveCoreHash?.matches(Regex("[a-fA-F0-9]{64}")) == true) { "Provide the verified custom core SHA-256" }
+}
 
 android {
     namespace = "org.freenet.androidnode"
@@ -21,6 +55,7 @@ android {
 
         val prebuiltNode = (project.findProperty("prebuiltNode") as String?)?.toBoolean() ?: false
         buildConfigField("Boolean", "PREBUILT_NODE", prebuiltNode.toString())
+        buildConfigField("Boolean", "LIVE_MESH_CORE", liveMeshCore.toString())
         val coreVersion = (project.findProperty("coreVersion") as String?)?.removePrefix("v")
             ?: "unknown"
         buildConfigField("String", "CORE_VERSION", "\"$coreVersion\"")
@@ -90,6 +125,14 @@ android {
             useLegacyPackaging = (project.findProperty("prebuiltNode") as String?)?.toBoolean() ?: false
         }
     }
+}
+
+if (liveMeshCore) {
+    val verifyLiveCore = tasks.register<VerifyLiveMeshExecutable>("verifyLiveMeshCore") {
+        executable.set(layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libfreenet.so"))
+        expectedSha256.set(liveCoreHash!!)
+    }
+    tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(verifyLiveCore) }
 }
 
 dependencies {

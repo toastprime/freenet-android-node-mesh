@@ -50,14 +50,14 @@ internal fun SitesPanel(
     modifier: Modifier = Modifier,
     onClose: () -> Unit,
     initialSites: List<FreenetSite>? = null,
-    nodeConnected: Boolean = true,
+    nodeReady: Boolean = true,
     onStartNode: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var sites by remember { mutableStateOf(initialSites ?: FreenetSites.load(context)) }
     var pendingSite by remember { mutableStateOf<FreenetSite?>(null) }
-    var openWhenConnected by remember { mutableStateOf<FreenetSite?>(null) }
+    var openWhenReady by remember { mutableStateOf<FreenetSite?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var editSite by remember { mutableStateOf<FreenetSite?>(null) }
     var newName by remember { mutableStateOf("") }
@@ -91,10 +91,10 @@ internal fun SitesPanel(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(nodeConnected) {
-        if (nodeConnected) {
-            openWhenConnected?.let { site ->
-                openWhenConnected = null
+    LaunchedEffect(nodeReady) {
+        if (nodeReady) {
+            openWhenReady?.let { site ->
+                openWhenReady = null
                 openInBrowser(site)
             }
         }
@@ -149,7 +149,7 @@ internal fun SitesPanel(
                                     ?: site
                                 if (!targetSite.url.startsWith(LOOPBACK_PREFIX)) {
                                     openInBrowser(targetSite)
-                                } else if (!nodeConnected) {
+                                } else if (!nodeReady) {
                                     pendingSite = targetSite
                                 } else {
                                     openInBrowser(targetSite)
@@ -241,7 +241,7 @@ internal fun SitesPanel(
                 TextButton(
                     onClick = {
                         pendingSite = null
-                        openWhenConnected = site
+                        openWhenReady = site
                         onStartNode()
                     },
                 ) {

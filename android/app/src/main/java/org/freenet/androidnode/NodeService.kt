@@ -28,26 +28,54 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import win.freecushion.meshnative.MeshRegistry
+import win.freecushion.meshnative.NativePublicBootstrap
+import win.freecushion.meshnative.WanFallbackState
 
 class NodeService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val lifecycleMutex = Mutex()
-    private var meshStarted = false
+    @Volatile private var meshStarted = false
+    private var meshSuppressed = false
+    private var meshChangeGeneration=0
+    private val meshWanFallback=WanFallbackState()
+    private var meshWanRetry: Job?=null
+    @Volatile private var lastBootstrapRetryAt = 0L
     private fun meshAvailable() = MeshRegistry.current() != null
+    private fun waitingLiveMesh() = BuildConfig.LIVE_MESH_CORE && meshStarted && MeshRegistry.running()
     private fun stopMesh() {
+        meshWanRetry?.cancel()
+        meshWanRetry=null
         if (meshStarted) {
             meshStarted = false
             MeshRegistry.stop(this)
         }
     }
-    private fun startMesh(policy: NodePolicyState) {
-        if (meshStarted) return
+    private fun wanEligible(policy: NodePolicyState, snapshot: ConnectivitySnapshot): Boolean =
+        policy.networkEligible(snapshot) && !snapshot.vpn &&
+            NativePublicBootstrap.uplink(this, policy.networkData == NetworkDataPolicy.UnmeteredOnly) != null
+    private fun updateMeshUplink(allowed:Boolean,snapshot:ConnectivitySnapshot){
+        MeshRegistry.setWanUsable(meshWanFallback.usable(allowed,snapshot.activeNetwork,SystemClock.elapsedRealtime()))
+    }
+    private fun publicUnavailable(snapshot:ConnectivitySnapshot){
+        meshWanFallback.failed(snapshot.activeNetwork,SystemClock.elapsedRealtime())
+        MeshRegistry.setWanUsable(false)
+        meshWanRetry?.cancel()
+        meshWanRetry=serviceScope.launch {
+            delay(WanFallbackState.RETRY_MS)
+            lifecycleMutex.withLock {
+                if(!userRequestedShutdown && meshStarted)reconcilePolicy(latestStartId,explicitStart=manualSessionActive)
+            }
+        }
+    }
+    private suspend fun startMesh(policy: NodePolicyState) {
+        if (meshStarted || meshSuppressed) return
+        withContext(Dispatchers.IO) { MeshRegistry.prepareIdentity(this@NodeService) }
         val port = when (policy.udpPortMode) {
             UdpPortMode.Custom -> policy.udpPort
             UdpPortMode.Saved -> ConfigToml.parseInt(ConfigToml.read(this), ConfigToml.NETWORK_PORT_KEY) ?: 31388
             UdpPortMode.Random -> java.net.DatagramSocket(0).use { it.localPort }
         }
-        MeshRegistry.start(this, port)
+        withContext(Dispatchers.IO) { MeshRegistry.start(this@NodeService, port) }
         meshStarted = true
     }
     private val connectivityChannel = Channel<ConnectivitySnapshot>(Channel.CONFLATED)
@@ -127,11 +155,10 @@ class NodeService : Service() {
                     val previousCharging = lastChargingState
                     lastChargingState = charging
                     val policy = NodePolicyRepository.state.value
-                    if (!policy.automatic) return
                     val lowNow = BatteryLimits.isLowBattery(
                         batteryPercent = lastBatteryPercent,
                         isCharging = charging,
-                        minPercent = policy.minBatteryPercent,
+                        minPercent = if(policy.automatic) policy.minBatteryPercent else 6,
                         currentlyPausedForBattery = pausedForBattery,
                     )
                     if (previousCharging != charging || lowNow != pausedForBattery) {
@@ -165,17 +192,18 @@ class NodeService : Service() {
         NodePolicyRepository.initialize(this)
         MeshRegistry.listener {
             serviceScope.launch {
+                val revision=++meshChangeGeneration
+                delay(2_000)
                 lifecycleMutex.withLock {
-                    if (userRequestedShutdown || !meshStarted) return@withLock
+                    if (revision!=meshChangeGeneration || userRequestedShutdown || !meshStarted) return@withLock
                     if (!MeshRegistry.running()) {
-                        // Discovery's own lab deadline ended; don't silently re-enable it.
                         meshStarted = false
-                        userRequestedShutdown = true
-                        shutDownNode(latestStartId, keepController = false)
-                        return@withLock
+                        meshSuppressed = true
                     }
-                    if (nativeIsActive()) {
-                        shutDownNode(latestStartId, keepController = true, waitingDetail = "Mesh link changed")
+                    // The native core consumes atomic route changes; nearby
+                    // peers must never restart an otherwise live WAN node.
+                    if (!BuildConfig.LIVE_MESH_CORE && nativeIsActive()) {
+                        shutDownNode(latestStartId, keepController = true, waitingDetail = "Mesh topology changed; reconnecting")
                     }
                     reconcilePolicy(latestStartId, explicitStart = manualSessionActive)
                 }
@@ -200,10 +228,9 @@ class NodeService : Service() {
             val listener = PowerManager.OnThermalStatusChangedListener { status ->
                 lastThermalStatus = status
                 val policy = NodePolicyRepository.state.value
-                if (!policy.automatic) return@OnThermalStatusChangedListener
                 val shouldPause = BatteryLimits.isThermalPaused(
                     thermalStatus = status,
-                    pauseOnHot = policy.pauseOnHot,
+                    pauseOnHot = if(policy.automatic) policy.pauseOnHot else true,
                     currentlyPausedForThermal = pausedForThermal,
                 )
                 if (shouldPause != pausedForThermal) {
@@ -254,6 +281,7 @@ class NodeService : Service() {
             ACTION_START_NETWORK -> {
                 NodePolicyRepository.setSuspended(this, false)
                 userRequestedShutdown = false
+                meshSuppressed = false
                 manualSessionActive = true
                 crashRestartAttempt = 0
                 crashRestartJob?.cancel()
@@ -306,6 +334,7 @@ class NodeService : Service() {
             ACTION_RESTART_NETWORK -> {
                 NodePolicyRepository.setSuspended(this, false)
                 userRequestedShutdown = false
+                meshSuppressed = false
                 manualSessionActive = true
                 crashRestartAttempt = 0
                 crashRestartJob?.cancel()
@@ -360,6 +389,7 @@ class NodeService : Service() {
     override fun onDestroy() {
         Log.i(TAG, "NodeService destroyed shutdownCompleted=$shutdownCompleted")
         MeshRegistry.listener(null)
+        meshChangeGeneration++
         stopMesh()
         connectivityMonitor.unregister()
         connectivityChannel.close()
@@ -572,33 +602,58 @@ class NodeService : Service() {
                     return
                 }
             } else {
-                pausedForBattery = false
-                pausedForThermal = false
-            }
-
-            if (!policy.wifiBandwidth.allowsRunning) {
-                val reason = "Wi-Fi mesh is disabled by the Wi-Fi bandwidth policy."
-                if (active) shutDownNode(startId, keepController = true, waitingDetail = reason)
-                stopMesh()
-                publishControllerState(reason)
-                return
-            }
-            if (!meshStarted) {
-                try {
-                    startMesh(policy)
-                } catch (e: Exception) {
-                    publishControllerState("Mesh discovery unavailable. Check Android permissions and UDP settings.")
+                // Manual testing still has an emergency battery/thermal guard.
+                pausedForBattery=BatteryLimits.isLowBattery(
+                    batteryPercent=lastBatteryPercent ?: readBatteryPercent(),
+                    isCharging=isCharging,
+                    minPercent=6,
+                    currentlyPausedForBattery=pausedForBattery,
+                )
+                pausedForThermal=BatteryLimits.isThermalPaused(
+                    thermalStatus=BatteryLimits.currentThermalStatus(powerManager),
+                    pauseOnHot=true,
+                    currentlyPausedForThermal=pausedForThermal,
+                )
+                if(pausedForBattery||pausedForThermal){
+                    val reason=if(pausedForThermal) BatteryLimits.thermalReason() else BatteryLimits.lowBatteryReason(lastBatteryPercent,6)
+                    if(active)shutDownNode(startId,keepController=true,waitingDetail=reason)
+                    else publishControllerState(reason)
+                    stopMesh()
                     return
                 }
             }
-            if (!meshAvailable()) {
-                val detail = "Discovering nearby Freenet mesh peer"
+
+            if (policy.power == NodePowerPolicy.Manual && !explicitStart && !manualSessionActive && !policy.startOnBoot && !active) {
+                shutdownCompleted = true
+                finishService(startId)
+                return
+            }
+            val wanAllowed=wanEligible(policy, connectivity)
+            updateMeshUplink(wanAllowed,connectivity)
+            if (!policy.wifiBandwidth.allowsRunning) stopMesh()
+            if (policy.wifiBandwidth.allowsRunning && !meshStarted && !meshSuppressed) {
+                try {
+                    startMesh(policy)
+                } catch (e: Exception) {
+                    if (!wanAllowed) {
+                        publishControllerState("Mesh discovery unavailable. Check Android permissions and UDP settings.")
+                        return
+                    }
+                }
+            }
+            if (!meshAvailable() && !wanAllowed && !waitingLiveMesh()) {
+                val detail = if (meshSuppressed) "Mesh unavailable; restart node to retry" else "Discovering nearby Freenet mesh peer"
                 if (active) shutDownNode(startId, keepController = true, waitingDetail = detail)
                 else publishControllerState(detail)
                 return
             }
 
             if (active) {
+                if (BuildConfig.PREBUILT_NODE && !wanAllowed && PrebuiltNodeProcess.hasPublicBootstrap()) {
+                    shutDownNode(startId, keepController = true, waitingDetail = "Uplink no longer permitted; switching to mesh only")
+                    startNode(startId, policy = policy)
+                    return
+                }
                 syncLiveBandwidthIfNeeded(policy, connectivity)
                 return
             }
@@ -647,7 +702,7 @@ class NodeService : Service() {
         policy: NodePolicyState,
         connectivity: ConnectivitySnapshot,
     ) {
-        val desiredCap = (if (policy.networkEligible(connectivity)) policy.activeBandwidthProfile(connectivity) else policy.wifiBandwidth).uploadCapBytesPerSec
+        val desiredCap = (if (wanEligible(policy, connectivity)) policy.activeBandwidthProfile(connectivity) else policy.wifiBandwidth).uploadCapBytesPerSec
         if (hasAppliedUploadCap && desiredCap == lastAppliedUploadCap) return
         val result = withContext(Dispatchers.IO) {
             ConfigToml.syncBandwidthLimitToFile(this@NodeService, desiredCap)
@@ -674,17 +729,19 @@ class NodeService : Service() {
         startInProgress = true
         try {
             val connectivity = connectivityMonitor.currentSnapshot()
-            if (!meshAvailable()) {
-                publishControllerState("Waiting for nearby mesh peer")
+            val wanAllowed=wanEligible(policy,connectivity)
+            if (!meshAvailable() && !wanAllowed && !waitingLiveMesh()) {
+                publishControllerState("Waiting for nearby mesh peer or allowed internet")
                 return
             }
-            val activeProfile = if (policy.networkEligible(connectivity)) policy.activeBandwidthProfile(connectivity) else policy.wifiBandwidth
+            val activeProfile = if (wanAllowed) policy.activeBandwidthProfile(connectivity) else policy.wifiBandwidth
             val uploadCap = activeProfile.uploadCapBytesPerSec
             lastAppliedUploadCap = uploadCap
             hasAppliedUploadCap = true
             lastTrafficSent = 0L
             lastTrafficReceived = 0L
             val startedAt = SystemClock.elapsedRealtime()
+            lastBootstrapRetryAt=startedAt
             startedAtElapsedRealtimeMs = startedAt
             NodeRepository.publishStarting(startedAt, NodeMode.Network)
             FreenetQuickSettingsTileService.requestUpdate(this)
@@ -712,7 +769,10 @@ class NodeService : Service() {
                 )
                 NodeBackend.appendInfoLog("NodeService starting network node")
                 val meshConfig = org.json.JSONObject(configJson)
-                    .put("meshPublicUplink", policy.networkEligible(connectivity)).toString()
+                    .put("meshPublicUplink", wanAllowed)
+                    .put("meshUplinkNetwork", connectivity.activeNetwork ?: "")
+                    .put("meshUnmeteredOnly", policy.networkData == NetworkDataPolicy.UnmeteredOnly)
+                    .toString()
                 val result = NodeBackend.startNetwork(this@NodeService, meshConfig)
                 val raw = result.getOrElse {
                     "Start error: ${it.message ?: "unknown error"}"
@@ -725,6 +785,12 @@ class NodeService : Service() {
             NodeRepository.publishLifecycleResponse(response)
             if (!responseIsSuccessful(response)) {
                 val startStatus = parseNodeStatus(response)
+                if(wanAllowed && meshStarted && !meshAvailable() &&
+                    startStatus.detail.contains("Gateway file is not ready", ignoreCase=true)){
+                    publicUnavailable(connectivity)
+                    publishControllerState("Public Freenet unavailable; discovering nearby mesh peers")
+                    return
+                }
                 if (isUdpPortInUseResponse(response)) {
                     NodeRepository.publishUdpPortInUse(startStatus.detail, response)
                     if (policy.notifyUdpBusy) {
@@ -793,12 +859,20 @@ class NodeService : Service() {
             gatewayRetryJob = null
             appInitiatedStop = false
             beginStatusUpdates()
+            if (BuildConfig.LIVE_MESH_CORE && wanAllowed && waitingLiveMesh() &&
+                !PrebuiltNodeProcess.hasPublicBootstrap()) {
+                publicUnavailable(connectivity)
+            }
             // If the active interface changed while startup was running (e.g. Wi-Fi -> Cellular
             // during gateway fetch or process spawn), schedule a clean restart on the new network.
             val postStartConnectivity = connectivityMonitor.currentSnapshot()
             if (BuildConfig.PREBUILT_NODE &&
                 !userRequestedShutdown &&
-                shouldRestartForNetworkChange(connectivity, postStartConnectivity, nodeActive = true)
+                shouldRestartForNetworkChange(connectivity, postStartConnectivity, nodeActive = true) &&
+                (!BuildConfig.LIVE_MESH_CORE ||
+                    (PrebuiltNodeProcess.hasPublicBootstrap() &&
+                        (!wanEligible(policy, postStartConnectivity) || connectivity.activeNetwork != postStartConnectivity.activeNetwork)) ||
+                    (!PrebuiltNodeProcess.hasPublicBootstrap() && wanEligible(policy, postStartConnectivity)))
             ) {
                 ServiceEventLog.record(
                     "network changed during startup " +
@@ -822,9 +896,14 @@ class NodeService : Service() {
                 delay(90_000)
                 val current = NodeRepository.state.value
                     val isolated = current.peers == 0
+                if(!userRequestedShutdown && isolated && meshStarted && !meshAvailable()){
+                    val latest=connectivityMonitor.currentSnapshot()
+                    if(wanEligible(NodePolicyRepository.state.value,latest))publicUnavailable(latest)
+                }
                 if (!userRequestedShutdown &&
                     isolated &&
                     nativeIsActive() &&
+                    !waitingLiveMesh() &&
                     isolatedRestartAllowed(isolatedRestartAttempt, MAX_ISOLATED_RESTARTS)
                 ) {
                     isolatedRestartAttempt += 1
@@ -876,7 +955,7 @@ class NodeService : Service() {
                         reconcilePolicy(latestStartId, explicitStart = false)
                         return@withLock
                     }
-                    if (!meshAvailable() && !policy.networkEligible(latest)) {
+                    if (!meshAvailable() && !wanEligible(policy,latest)) {
                         ServiceEventLog.record("network ineligible after settle; reconciling policy")
                         reconcilePolicy(latestStartId, explicitStart = false)
                         return@withLock
@@ -908,6 +987,18 @@ class NodeService : Service() {
             }
         }
         NodeRepository.publishConnectivity(snapshot, response)
+        val policyNow=NodePolicyRepository.state.value
+        updateMeshUplink(wanEligible(policyNow,snapshot),snapshot)
+        if (BuildConfig.PREBUILT_NODE && PrebuiltNodeProcess.hasPublicBootstrap() &&
+            (!wanEligible(policyNow,snapshot) || (previous != null && previous.activeNetwork!=snapshot.activeNetwork)) && !userRequestedShutdown) {
+            // Stop promptly rather than leave old WAN sockets running through
+            // an unapproved metered or changed default network.
+            lifecycleMutex.withLock {
+                if (nativeIsActive()) shutDownNode(latestStartId,keepController=true,waitingDetail="Internet interface changed")
+                reconcilePolicy(latestStartId,explicitStart=manualSessionActive)
+            }
+            return
+        }
         val nodeActive = nativeIsActive()
         val nodeActiveOrStarting = nodeActive || startInProgress || manualSessionActive
         val networkChanged = shouldRestartForNetworkChange(previous, snapshot, nodeActiveOrStarting)
@@ -916,13 +1007,28 @@ class NodeService : Service() {
                 "${snapshot.networkType}/${snapshot.validated}/${snapshot.metered} " +
                 "active=$nodeActive starting=$startInProgress restart=$networkChanged",
         )
+        // A genuine uplink restoration may still require a controlled restart
+        // to install the freshly authorized public bootstrap list. A radio
+        // group change alone does not. Keep the immediate policy guard above
+        // for the case where WAN becomes forbidden or changes interface.
+        if (BuildConfig.LIVE_MESH_CORE && !userRequestedShutdown) {
+            if (nodeActive && !PrebuiltNodeProcess.hasPublicBootstrap() && networkChanged &&
+                wanEligible(policyNow, snapshot)) {
+                scheduleConnectivityRestart()
+                return
+            }
+            lifecycleMutex.withLock {
+                reconcilePolicy(latestStartId, explicitStart = manualSessionActive)
+            }
+            return
+        }
         if (BuildConfig.PREBUILT_NODE &&
             networkChanged &&
             !userRequestedShutdown
         ) {
             val policy = NodePolicyRepository.state.value
             val handoffInProgress = !snapshot.available || !snapshot.validated
-            val policyEligible = meshAvailable() || policy.networkEligible(snapshot)
+            val policyEligible = meshAvailable() || wanEligible(policy,snapshot)
             var scheduledRestart = false
             if (handoffInProgress || policyEligible) {
                 // The process has no connectivity callback. Wait for the new
@@ -987,8 +1093,29 @@ class NodeService : Service() {
                     if (natTick == 1 || !hasAppliedUploadCap) {
                         val currentPolicy = NodePolicyRepository.state.value
                         val currentConn = connectivityMonitor.currentSnapshot()
-                        if (currentPolicy.networkEligible(currentConn)) {
+                        if (wanEligible(currentPolicy,currentConn) || meshAvailable()) {
                             syncLiveBandwidthIfNeeded(currentPolicy, currentConn)
+                        }
+                    }
+                    // A failed official bootstrap refresh must not interrupt a
+                    // working local mesh. Retry metadata quietly, then restart
+                    // the full node only after an allowed uplink is verified.
+                    if (BuildConfig.PREBUILT_NODE && !PrebuiltNodeProcess.hasPublicBootstrap() &&
+                        now-lastBootstrapRetryAt>=120_000L && (meshAvailable() || waitingLiveMesh()) && !userRequestedShutdown) {
+                        lastBootstrapRetryAt=now
+                        val p=NodePolicyRepository.state.value
+                        val conn=connectivityMonitor.currentSnapshot()
+                        val network=if(wanEligible(p,conn)) NativePublicBootstrap.uplink(this@NodeService,p.networkData==NetworkDataPolicy.UnmeteredOnly) else null
+                        if(network!=null && runCatching { NativePublicBootstrap.load(network).isNotEmpty() }.getOrDefault(false)){
+                            serviceScope.launch {
+                                lifecycleMutex.withLock {
+                                    if(!userRequestedShutdown && !PrebuiltNodeProcess.hasPublicBootstrap() &&
+                                        NativePublicBootstrap.uplink(this@NodeService,p.networkData==NetworkDataPolicy.UnmeteredOnly)==network){
+                                        shutDownNode(latestStartId,keepController=true,waitingDetail="Public bootstrap restored")
+                                        reconcilePolicy(latestStartId,explicitStart=manualSessionActive)
+                                    }
+                                }
+                            }
                         }
                     }
                     val uiForeground = NodeRepository.uiForeground
@@ -1010,6 +1137,12 @@ class NodeService : Service() {
                                     bytesSent = counts.bytesSent,
                                     bytesReceived = counts.bytesReceived,
                                 )
+                                if(counts.peers>0&&!meshAvailable()&&PrebuiltNodeProcess.hasPublicBootstrap()){
+                                    meshWanFallback.confirmed()
+                                    meshWanRetry?.cancel()
+                                    val latest=connectivityMonitor.currentSnapshot()
+                                    updateMeshUplink(wanEligible(NodePolicyRepository.state.value,latest),latest)
+                                }
                                 NodeRepository.publishNatHint(
                                     if (meshAvailable() && counts.peers > 0) "Mesh peer connected" else counts.natHint,
                                 )

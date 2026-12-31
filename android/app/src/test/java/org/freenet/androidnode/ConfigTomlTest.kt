@@ -6,6 +6,15 @@ import org.junit.Test
 
 class ConfigTomlTest {
     @Test
+    fun meshGatewayRoleIsClearedBeforeStandaloneStart() {
+        val original="mode = \"network\"\nis_gateway = true\npublic-network-address = \"192.168.49.2\"\npublic_network_port = 31388\nmax-number-of-connections = 5\n"
+        val result=ConfigToml.clearMeshRole(original)
+        assertEquals(true,result.contains("is_gateway = false"))
+        assertEquals(false,result.contains("public-network-address"))
+        assertEquals(false,result.contains("public_network_port"))
+        assertEquals(5,ConfigToml.parseInt(result,ConfigToml.MAX_KEY))
+    }
+    @Test
     fun upsertReplacesExistingKeyAndAppendsMissingKey() {
         val original = "min-number-of-connections = 10\nmax-number-of-connections = 25\n"
         val updated = ConfigToml.upsertInt(original, ConfigToml.MIN_KEY, 15)

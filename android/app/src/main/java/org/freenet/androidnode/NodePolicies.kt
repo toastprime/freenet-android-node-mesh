@@ -85,6 +85,11 @@ internal fun isGatewayOnlyHint(natHint: String?): Boolean =
 internal fun nodeIsConnected(state: NodePhase, peers: Int): Boolean =
     state == NodePhase.RunningNetwork && peers > 0
 
+/** A locally served app can be cached or reachable through a single mesh peer.
+ * Do not gate opening it on public-network status or asynchronous peer counters. */
+internal fun nodeCanOpenLocalSite(state: NodePhase, serviceActive: Boolean): Boolean =
+    serviceActive && state.isRunning
+
 internal fun shouldRestartForNetworkChange(
     previous: ConnectivitySnapshot?,
     current: ConnectivitySnapshot,

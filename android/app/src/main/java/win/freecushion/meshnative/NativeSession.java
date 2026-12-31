@@ -5,14 +5,27 @@ final class NativeSession {
  private final Context context;private final int port;private String localKey="",peerKey="",state="Connecting nearby peer";private InetAddress here,there;private int peerPort;private boolean closed;
  NativeSession(Context c){context=c.getApplicationContext();port=MeshRegistry.port();}
  synchronized String status(){return state;}
- synchronized NativeWire outgoing()throws IOException{return new NativeWire(localKey,port);}
+ synchronized NativeWire outgoing()throws IOException{
+  if(closed)throw new IOException("Session closed");
+  if(localKey.isEmpty())try{localKey=stockIdentity(context);}catch(Exception e){throw new IOException("Mesh identity unavailable",e);}
+  return new NativeWire(localKey,port);
+ }
  synchronized void accept(NativeWire f,InetAddress l,InetAddress r)throws IOException{
   if(closed)return;if(!(l instanceof Inet4Address)||!(r instanceof Inet4Address)||!l.isSiteLocalAddress()||!r.isSiteLocalAddress()||l.equals(r))throw new IOException("Invalid direct endpoint");
   if(here!=null&&(!here.equals(l)||!there.equals(r)))throw new IOException("Endpoint changed");here=l;there=r;
   if(!f.key.isEmpty()){if(!peerKey.isEmpty()&&(!peerKey.equals(f.key)||peerPort!=f.port)){close();throw new IOException("Peer identity changed");}peerKey=f.key;peerPort=f.port;}
  }
- synchronized void tick(){if(closed||here==null)return;if(localKey.isEmpty())try{localKey=stockIdentity(context);}catch(Exception e){state="Mesh identity unavailable: "+e.getClass().getSimpleName();return;}if(peerKey.isEmpty()){state="Waiting for peer public key";return;}if(localKey.equals(peerKey)){state="Duplicate peer identity";return;}state="Mesh connected";MeshRegistry.publish(this,new MeshRegistry.Link(here.getHostAddress(),there.getHostAddress(),peerKey,port,peerPort));}
+ synchronized void tick()throws IOException{
+  if(closed||here==null)throw new IOException("Closed or incomplete mesh route");
+  if(localKey.isEmpty())try{localKey=stockIdentity(context);}catch(Exception e){state="Mesh identity unavailable";throw new IOException("Mesh identity unavailable",e);}
+  if(peerKey.isEmpty()||localKey.equals(peerKey)){state="Missing or duplicate peer identity";throw new IOException(state);}
+  if(!MeshRegistry.publish(this,new MeshRegistry.Link(here.getHostAddress(),there.getHostAddress(),peerKey,port,peerPort))){
+   state="Mesh route refused";throw new IOException(state);
+  }
+  state="Mesh connected";
+ }
  synchronized void close(){closed=true;MeshRegistry.clear(this);localKey="";}
+ synchronized void suspend(){if(!closed){MeshRegistry.clear(this);state="Reconnecting mesh control";}}
  static synchronized String stockIdentity(Context c)throws Exception{
   File dir=new File(c.getFilesDir(),"freenet/prebuilt/data/secrets");if(!dir.mkdirs()&&!dir.isDirectory())throw new IOException("Secret dir");
   File file=new File(dir,"transport_keypair");

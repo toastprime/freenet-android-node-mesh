@@ -273,12 +273,26 @@ class ConnectionLimitsTest {
     }
 
     @Test
-    fun freenetSitesMenuNeedsAConnectedNode() {
+    fun connectedStatusRequiresActualNetworkPeer() {
         assertEquals(true, nodeIsConnected(NodePhase.RunningNetwork, 1))
         assertEquals(false, nodeIsConnected(NodePhase.RunningNetwork, 0))
         assertEquals(false, nodeIsConnected(NodePhase.RunningLocal, 1))
         assertEquals(false, nodeIsConnected(NodePhase.Starting, 1))
         assertEquals(false, nodeIsConnected(NodePhase.Stopped, 0))
+    }
+
+    @Test
+    fun freenetSitesMenuOnlyNeedsRunningLocalProcess() {
+        assertEquals(true, nodeCanOpenLocalSite(NodePhase.RunningNetwork, true))
+        assertEquals(true, nodeCanOpenLocalSite(NodePhase.RunningLocal, true))
+        assertEquals(false, nodeCanOpenLocalSite(NodePhase.RunningNetwork, false))
+        assertEquals(false, nodeCanOpenLocalSite(NodePhase.Starting, true))
+        assertEquals(false, nodeCanOpenLocalSite(NodePhase.Waiting, true))
+        assertEquals(false, nodeCanOpenLocalSite(NodePhase.Stopped, false))
+        assertEquals("Connected", networkStatusLabel(NodePhase.RunningNetwork,
+            NodeMode.Network, 1, true, "Mesh peer connected"))
+        assertEquals("Connecting", networkStatusLabel(NodePhase.RunningNetwork,
+            NodeMode.Network, 0, true, "Mesh peer connected"))
     }
 
     @Test
