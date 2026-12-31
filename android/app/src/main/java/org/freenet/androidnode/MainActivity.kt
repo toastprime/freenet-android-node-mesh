@@ -252,6 +252,27 @@ private fun NodeScreen(
         pendingNotificationAction = null
     }
 
+    var pendingMeshAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val meshPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val action = pendingMeshAction
+        pendingMeshAction = null
+        val nearbyOk = Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+        if (nearbyOk && context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) action?.invoke()
+        else android.widget.Toast.makeText(context, "Mesh requires Nearby Devices and precise foreground location for Android Wi-Fi Direct. No GPS is queried.", android.widget.Toast.LENGTH_LONG).show()
+    }
+    fun withMeshPermission(action: () -> Unit) {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) needed += Manifest.permission.NEARBY_WIFI_DEVICES
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed += Manifest.permission.ACCESS_COARSE_LOCATION
+            needed += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        if (needed.isEmpty()) action() else {
+            pendingMeshAction = action
+            meshPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
     fun withNotificationPermission(action: () -> Unit) {
         if (
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -289,7 +310,7 @@ private fun NodeScreen(
     fun applyUdpFallback(mode: UdpPortMode) {
         saveUdpPortSettings(mode, policyState.udpPort)
         if (!networkNodeIsLive(nodeState.state, nodeState.mode)) {
-            withNotificationPermission(nodeViewModel::startNetworkNode)
+            withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
         }
     }
 
@@ -381,7 +402,7 @@ private fun NodeScreen(
             autoStartedForLink != target
         ) {
             autoStartedForLink = target
-            withNotificationPermission(nodeViewModel::startNetworkNode)
+            withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
         }
     }
 
@@ -630,7 +651,7 @@ private fun NodeScreen(
                             onScheduleOnMinutes = nodeViewModel::setScheduleOnMinutes,
                             scheduleWaiting = scheduleConnectNowVisible(scheduleNowMs, policyState),
                             onConnectNow = {
-                                withNotificationPermission(nodeViewModel::startNetworkNode)
+                                        withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
                             },
                             startOnBoot = policyState.startOnBoot,
                             onStartOnBoot = nodeViewModel::setStartOnBoot,
@@ -831,11 +852,11 @@ private fun NodeScreen(
                             lastUpEpochMs = policyState.lastNetworkUpEpochMs,
                             resetMessage = resetMessage,
                             onStartNetwork = {
-                                withNotificationPermission(nodeViewModel::startNetworkNode)
+                                    withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
                             },
                             onStop = nodeViewModel::stopNode,
                             onRestart = {
-                                withNotificationPermission(nodeViewModel::restartNetworkNode)
+                                    withMeshPermission { withNotificationPermission(nodeViewModel::restartNetworkNode) }
                             },
                             crashReportPending = crashReportPending,
                             onDismissCrashLog = {
@@ -920,7 +941,7 @@ private fun NodeScreen(
                     onClose = { showSites = false },
                     nodeConnected = nodeIsConnected(nodeState.state, nodeState.peers),
                     onStartNode = {
-                        withNotificationPermission(nodeViewModel::startNetworkNode)
+                        withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
                     },
                 )
             } else if (showDappAlerts) {
@@ -1050,7 +1071,7 @@ private fun NodeScreen(
             restart = restart,
             onConfirm = {
                 pendingRestart = null
-                withNotificationPermission(nodeViewModel::restartNetworkNode)
+            withMeshPermission { withNotificationPermission(nodeViewModel::restartNetworkNode) }
                 closeDrawer()
             },
             onDismiss = { pendingRestart = null },

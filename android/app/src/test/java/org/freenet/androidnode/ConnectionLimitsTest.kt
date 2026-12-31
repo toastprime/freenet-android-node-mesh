@@ -40,8 +40,15 @@ class ConnectionLimitsTest {
         val files = java.io.File("/data/user/0/app/files")
         val cache = java.io.File("/data/user/0/app/cache")
         val paths = nodeRuntimeResetPaths(files, cache).map { it.path.replace('\\', '/') }
-        assertEquals(true, paths.any { it.endsWith("freenet/logs") })
-        assertEquals(true, paths.any { it.endsWith("freenet/database") })
+        if (BuildConfig.PREBUILT_NODE) {
+            assertEquals(true, paths.any { it.endsWith("freenet/prebuilt/data/db") })
+            assertEquals(true, paths.any { it.endsWith("freenet/prebuilt/data/contracts") })
+            assertEquals(true, paths.any { it.endsWith("freenet/prebuilt/data/delegates") })
+            assertEquals(false, paths.any { it.contains("secrets") })
+        } else {
+            assertEquals(true, paths.any { it.endsWith("freenet/logs") })
+            assertEquals(true, paths.any { it.endsWith("freenet/database") })
+        }
         assertEquals(false, paths.any { it.contains("identity") })
         assertEquals(false, paths.any { it.contains("config") })
     }

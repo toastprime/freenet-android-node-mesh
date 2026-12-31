@@ -11,7 +11,7 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "org.freenet.androidnode"
+        applicationId = "win.freecushion.freenetmesh"
         minSdk = 28
         targetSdk = 36
         versionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 2

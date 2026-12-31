@@ -11,6 +11,8 @@ import java.io.OutputStreamWriter
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
+import win.freecushion.meshnative.MeshRegistry
+import win.freecushion.meshnative.NativePublicBootstrap
 
 /**
  * Runs the official `freenet` binary, shipped as `libfreenet.so` in jniLibs,
@@ -65,6 +67,8 @@ internal object PrebuiltNodeProcess {
         appendInfoLog("start requested (network)")
         val myGen = lifecycleGen.incrementAndGet()
         val config = JSONObject(configJson)
+        val mesh = MeshRegistry.current()
+            ?: return Result.failure(IllegalStateException("Waiting for confirmed Wi-Fi Direct peer"))
         val binary = File(context.applicationInfo.nativeLibraryDir, "libfreenet.so")
         require(binary.isFile) {
             "Prebuilt freenet binary is missing from ${binary.parent}"
@@ -202,88 +206,17 @@ internal object PrebuiltNodeProcess {
         }
         applyNetworkPortMode(configFile, udpPortMode, coercedCustomPort)
 
-        val effectiveUdpPort = when (udpPortMode) {
-            UdpPortMode.Custom -> coercedCustomPort
-            UdpPortMode.Saved -> ConfigToml.parseInt(configFile.readText(), ConfigToml.NETWORK_PORT_KEY)
-            UdpPortMode.Random -> null
+        // One negotiated UDP endpoint, one native process and one persistent
+        // node store. Only an allowed validated uplink fetches public seeds.
+        val effectiveUdpPort = mesh.localPort
+        val uplink = if (config.optBoolean("meshPublicUplink", false)) NativePublicBootstrap.uplink(context) else null
+        val publicSeeds = if (uplink == null) emptyList() else NativePublicBootstrap.load(uplink)
+        if (stopRequested || lifecycleGen.get() != myGen || MeshRegistry.current() != mesh) {
+            return@runCatching successEnvelope("Stopped", "Mesh changed before process launch")
         }
-
-        // The musl binary cannot use Android's DNS resolver, so download the
-        // gateway index with the app's TLS stack and resolve hostnames (both
-        // gateways and the telemetry collector) in parallel here.
-        val gatewaysReady = java.util.concurrent.atomic.AtomicBoolean(false)
-        val resolvedTelemetryRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
-        appendInfoLog("checking gateway files")
-        val telemetryThread = Thread({
-            runCatching {
-                resolvedTelemetryRef.set(resolveTelemetryEndpoint())
-            }.onFailure {
-                appendInfoLog("telemetry endpoint DNS lookup failed: ${it.message}")
-            }
-        }, "telemetry-dns").apply {
-            isDaemon = true
-            start()
-        }
-        val downloader = Thread({
-            runCatching {
-                gatewaysReady.set(
-                    ensureGateways(configDir, context.filesDir, refreshKeys = coreChanged),
-                )
-            }.onFailure {
-                appendInfoLog("gateway download failed: ${it.message}")
-            }
-        }, "gateways-download").apply {
-            isDaemon = true
-            start()
-        }
-        activeDownloadThread = downloader
-        try {
-            try {
-                downloader.join(25_000)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        } finally {
-            if (activeDownloadThread === downloader) {
-                activeDownloadThread = null
-            }
-        }
-        if (stopRequested || lifecycleGen.get() != myGen) {
-            downloader.interrupt()
-            telemetryThread.interrupt()
-            appendInfoLog("start cancelled while preparing gateways")
-            return@runCatching successEnvelope("Stopped", "Start cancelled before process launch")
-        }
-        if (downloader.isAlive) {
-            appendInfoLog("gateway download timed out; checking saved copy")
-            downloader.interrupt()
-        }
-        if (!gatewaysReady.get() && hasReadySavedGateways(configDir, context.filesDir)) {
-            appendInfoLog("using saved gateways.toml fallback after refresh timeout/failure")
-            gatewaysReady.set(true)
-        }
-        if (!gatewaysReady.get()) {
-            appendInfoLog("gateways.toml is not ready; refusing to start the node")
-            return Result.failure(
-                IllegalStateException("Gateway file is not ready; check the network and retry"),
-            )
-        }
-        telemetryThread.join(3_000)
-        if (telemetryThread.isAlive) {
-            telemetryThread.interrupt()
-        }
-        val resolvedTelemetry = resolvedTelemetryRef.get()
-        applyTelemetryConfig(
-            configFile = configFile,
-            resolvedEndpoint = resolvedTelemetry,
-            previousResolvedEndpoint = previousTelemetryEndpoint,
-        )
         runtimePrefs.edit().apply {
             if (coreChanged) {
                 putString(NodeBackup.CORE_VERSION_KEY, BuildConfig.CORE_VERSION)
-            }
-            if (resolvedTelemetry != null) {
-                putString(TELEMETRY_RESOLVED_ENDPOINT_KEY, resolvedTelemetry)
             }
         }.apply()
         Log.i(
@@ -303,9 +236,21 @@ internal object PrebuiltNodeProcess {
             "--ws-api-port", websocketPort.toString(),
             "--disable-auto-update",
             "--skip-load-from-network",
+            "--telemetry-enabled=false",
+            "--otel-telemetry-enabled=false",
+            "--is-gateway",
+            "--network-address", if (publicSeeds.isEmpty()) mesh.local else "0.0.0.0",
+            "--network-port", effectiveUdpPort.toString(),
+            "--public-network-address", mesh.local,
+            "--public-network-port", effectiveUdpPort.toString(),
+            "--transport-keypair", File(secretsDir, "transport_keypair").absolutePath,
+            "--gateway", mesh.gateway(),
         )
-        if (customPort) {
-            arguments += listOf("--network-port", coercedCustomPort.toString())
+        for (seed in publicSeeds) {
+            arguments += listOf("--gateway", seed)
+        }
+        if (publicSeeds.isEmpty()) {
+            arguments += listOf("--min-number-of-connections", "1", "--max-number-of-connections", "2")
         }
 
         val command = mutableListOf(
@@ -329,7 +274,7 @@ internal object PrebuiltNodeProcess {
 
         appendInfoLog("starting process: ${arguments.joinToString(" ")}")
         val started = synchronized(processLock) {
-            if (stopRequested || lifecycleGen.get() != myGen) {
+            if (stopRequested || lifecycleGen.get() != myGen || MeshRegistry.current() != mesh) {
                 appendInfoLog("start cancelled before spawning process")
                 return@runCatching successEnvelope("Stopped", "Start cancelled before process launch")
             }

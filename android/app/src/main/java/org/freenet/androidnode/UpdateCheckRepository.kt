@@ -50,11 +50,12 @@ internal object UpdateCheckRepository {
     }
 
     suspend fun checkAutomatic(context: Context, peerVersion: String? = null) {
-        check(context.applicationContext, peerVersion, force = false)
+        // A locally signed fork must not install an upstream APK over itself.
+        return
     }
 
     suspend fun checkManual(context: Context, peerVersion: String? = null) {
-        check(context.applicationContext, peerVersion, force = true)
+        mutableState.value = UpdateUiState(message = "Mesh fork uses locally built updates.")
     }
 
     fun dismiss() {
