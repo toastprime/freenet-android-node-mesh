@@ -7,7 +7,7 @@
 Mesh Edition runs a full Freenet node with Wi-Fi Direct as an additional transport for nearby phones. Internet-connected nodes advertise for nearby offline peers. A phone without internet can start its native node, discover peers and fetch Freenet contracts through a nearby node. Version 0.20 adds an opt-in private router link over ordinary local-only Wi-Fi, alongside the existing direct radio connection.
 
 - **One persistent Freenet process.** Android discovers and authenticates nearby radio endpoints; the Rust core adds and removes those routes while running rather than restarting on each mesh change. A network-scoped UDP socket handles the private router link without binding the whole process to that network.
-- **Both phones run full nodes.** No permanent master or hotspot. A permitted internet uplink can connect a phone to public Freenet peers and serve nearby offline nodes.
+- **Each device runs a full node.** No permanent master or hotspot is required. A permitted internet uplink can connect a device to public Freenet peers and serve nearby offline nodes.
 - **Existing apps and settings.** The local API remains at `http://127.0.0.1:7509/`; River, Radica and other Freenet clients use the normal protocol and API. Upstream controls, identity backup, resource limits, storage and diagnostics remain.
 - **App-private data.** No root, system-wide VPN, general internet proxy, or access to contacts, SMS or personal photos. Native Freenet stores contracts in its own app storage. Android requires Nearby Devices, precise foreground location and notification permission; the app does not read GPS coordinates.
 
@@ -20,16 +20,16 @@ flowchart LR
 
 The mesh carries **Freenet traffic only**, not ordinary web browsing or cellular calls. A real change of the allowed Internet interface may still require a controlled native restart to enforce network policy; nearby mesh topology alone does not.
 
-## Quick installation and test
+## Quick start
 
-1. Use two ARM64 Android phones with Wi-Fi Direct; the tested devices run Android 16.
-2. Build the APK using the instructions below (or use an explicitly identified 0.20 test APK if available). Install it on both devices. Review Android's installation prompt. The fork uses its own application ID.
-3. Stop any other Freenet node on each phone before starting Mesh Edition; the usual localhost port 7509 cannot be bound by two nodes on the same device. There is no need to uninstall the original app or erase its data.
-4. If desired, install the node and Freenet apps/browser together in a protected profile, such as Samsung Secure Folder or an Android work profile.
-5. Start the node and grant the required Android permissions. Accept any Android Wi-Fi Direct association prompt. Keep one phone online; on the other enable airplane mode, then enable the **Wi-Fi radio** without connecting to an ordinary Wi-Fi network.
-6. Once a radio peer is authenticated, open a Freenet contract on the offline phone using the local browser/API. The local dashboard can be available before a peer is connected; it is not proof of Internet access.
+1. Use a compatible ARM64 Android device. Wi-Fi Direct support is needed for nearby mesh connections.
+2. Build the Mesh Edition APK using the instructions below, or obtain a verified Mesh Edition APK from a trusted source. Install the APK and review Android's installation prompt. Mesh Edition has its own application ID.
+3. If another Freenet node is running on the device, stop it before starting Mesh Edition to avoid a conflict on localhost port 7509. Back up important identities and settings; there is no need to uninstall the original app.
+4. Open Mesh Edition and grant the requested permissions for nearby discovery and background operation. If using a separate Android profile, install any Freenet apps or browser in the same profile as the node.
+5. Start the node. It can connect to the public Freenet network using an allowed internet connection, or discover compatible nearby mesh nodes using Wi-Fi Direct. Keep the Wi-Fi radio enabled for mesh discovery, even when no ordinary Wi-Fi network is available. Accept any Android association prompt if it appears.
+6. Open the local Freenet interface at `http://127.0.0.1:7509/` or launch a compatible Freenet app. The node can start before it has peers; a local dashboard alone does not confirm network connectivity.
 
-Use the side menu to adjust network, storage, bandwidth and power policies. Stop the node with the app controls or notification. Freenet nodes may cache contracts; use appropriate storage limits.
+Use the side menu to configure network, storage, bandwidth and power policies. Stop the node using the app controls or notification when no longer needed. Freenet nodes may cache contracts; choose storage limits appropriate for your device.
 
 ## Build from source
 
