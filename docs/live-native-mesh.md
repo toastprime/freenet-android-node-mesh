@@ -1,70 +1,40 @@
-# Live native mesh 0.13
+# Live native mesh 0.20
 
-This version preserves the user-owned node store and Android radio protocol
-while moving the nearby peer lifecycle into the native Freenet Rust executable.
+This version preserves the native Freenet store, contract API and identity while extending the existing Wi-Fi Direct transport with an optional local-only router link.
 
 ```mermaid
 flowchart LR
-    A[Android Wi-Fi Direct] --> B[Signed radio round trip]
-    B --> C[Bounded app-private atomic route file]
-    C --> D[One live Rust Freenet transport manager]
-    W[Allowed public bootstrap] --> D
-    D --> E[Local contract API and persistent store]
+    A[Android Wi-Fi Direct discovery] --> B[Authenticated signed control exchange]
+    R[Managed Wi-Fi station callback] --> B
+    B --> C[Atomic app-private route snapshot]
+    C --> D[Native route catalog]
+    D --> E[Scoped UDP socket for managed Wi-Fi]
+    D --> F[Ordinary UDP socket for direct / WAN]
+    E --> G[One Freenet transport manager]
+    F --> G
+    G --> H[Local contract API and persistent store]
 ```
 
-- A cold offline phone starts its native listener while discovery runs, even
-  before a neighbor appears. Signed control exchanges renew each peer's
-  freshness; missing control exchanges and group teardown retire routes. The
-  route file contains only addresses, UDP ports, transport public keys and a
-  monotonic revision. The file is committed with Android `AtomicFile`; the
-  core independently validates it and expires unrenewed snapshots.
-- Local peers do not change launch arguments or restart the native process.
-  The core's wildcard network socket survives newly created P2P interfaces.
-  Private neighbors are not added to the public seed list or advertised as
-  gateways. The existing node identity and app-private data remain in place.
-- Actual changes to the permitted Internet interface retain the separate
-  existing safety policy: a controlled restart may still be needed to remove
-  forbidden WAN sockets or install newly authorized public bootstrap seeds.
-  Mesh disconnect/rejoin alone must not do so. Battery, thermal, network
-  data policy, user stop, and crash recovery remain authoritative.
-- No root, VPN, external forwarding, contact/photo/SMS access, or new Android
-  permission. The local client API remains bound to loopback.
+- Cold offline nodes start their listener while discovery runs. Verified endpoint/key pairs carry monotonic revisions and expire without renewed control exchanges. The `fmesh2` snapshot supplies the exact OS network handle only for an app-owned managed station route; `fmesh1` remains compatible.
+- The Android adapter selects a distinct station UDP port. The Rust core uses `android_setsocknetwork` on a socket for the exact verified endpoint; it verifies the selected source address and rejects unavailable or retired routes. Wi-Fi Direct and WAN traffic retain the ordinary socket. No blanket private-address whitelist or shared default-route override.
+- Android uses `WifiNetworkSpecifier` with user consent for local-only Wi-Fi, and serializes initial station association and Wi-Fi Direct discovery. The Windows adapter holds the admitted Wi-Fi Direct device reference for the life of the link.
+- A radio topology change alone should not require a native process restart. A real change of permitted WAN may still require a controlled restart to enforce network policy or restore bootstrap seeds. Do not mistake an authenticated control route for an established native connection.
+- The client API stays loopback-only. No system-wide VPN, root access, arbitrary forwarding or access to contacts, SMS or photos is required. The project does not provide general Internet sharing.
 
-## Build and verification
+## Build and source verification
 
-The experimental Rust core is maintained separately from stock Freenet,
-against upstream v1.0.2. Local native Docker tests verify two bridged private
-networks, fresh contract retrieval, selective mesh removal/rejoin, identical
-upstream connection ID and process marker, and preservation of a saved
-gateway cache during the seedless offline start. These are not radio
-performance measurements.
+Upstream Freenet core v1.0.2, Rust 1.100.1, Android NDK r28c (28.2.13676358), API 28 and ARM64. See [complete shared source patch](../core-patches/README.md) and the root README. Package the native executable, not a JNI library, as `android/app/src/main/jniLibs/arm64-v8a/libfreenet.so` and verify its actual SHA-256 in Gradle. Windows uses a separate radio/control adapter, built with the Windows SDK; its core is compiled from the same source family.
 
-Use the upstream-pinned NDK 28.2.13676358 (r28c), Rust 1.100.1, ARM64 and
-Android API 28. Package the resulting **executable** (not a JNI library) as
-`app/src/main/jniLibs/arm64-v8a/libfreenet.so`. Verify its ELF architecture,
-16 KiB LOAD alignment, interpreter, and SHA-256 before packaging. Gradle's
-explicit opt-in `-PprebuiltNode=true -PliveMeshCore=true -Pabis=arm64-v8a
--PliveCoreSha256=<verified executable SHA-256>` verifies the actual artifact
-instead of silently substituting a stock binary. Use a distinct app version
-for the candidate.
+## Verified development candidate (December 31, 2026)
 
-Verify that the installed app launches the native child and its local
-dashboard before testing Wi-Fi Direct. Then disconnect/rejoin only the
-offline phone while the online phone's WAN remains unchanged; test fresh
-contract retrieval and separately measure actual performance, screen lock,
-battery and range. A successful APK build is not a physical test pass.
+- Android source revision `41a6ed40ec917bfea2292c5b71f49b2f39e9e86a`.
+- Native core source revision `e967ef4512876f23df974507ed70d5d3680c8462`, based on upstream v1.0.2. Tested ARM64 executable SHA-256 `46a173dacc2b33679a42d31d6e53e5af672f6dd232fc93c8f6da36fc234bc996`.
+- APK `FreenetMeshRouter20.apk`, version code 20, `0.20-native-scoped-router`; SHA-256 `5f4e946c6ec5c0273e87a83533bc5c0fa175f08758f123ca8d01b0d65993606a`. 152 Android unit tests passed, verified v2 APK signature and 16 KiB ELF and APK alignment. These hashes identify the local test artifacts; they are not public release downloads.
+- Native: nine route catalog cases, two scoped UDP loopback tests, Windows compile-check and ARM64 cross-compilation. The earlier three-node Linux simulation verified independent link loss and rejoin, fresh and negative contract fetches, and unchanged surviving native connection IDs. Simulation injects route snapshots; it does not emulate radio performance.
+- Physical: a Windows x64 host with Intel AX200 and a private, password-protected local-only AP, a TCL phone running 0.20, and Samsung Galaxy A15 running 0.13. The actual Windows native executable used core revision `8b296fa6f89234705eac0fc56aedfd3fa5af20ee`. The dual-link phone had two native peers and distinct station and P2P interfaces. A freshly published benign test website was delivered from the isolated Windows node to the offline phone. Windows retained the same native peer ID beyond ten minutes, avoiding the earlier AP cutoff.
+- Reverse test: the dual-link phone enabled 5G and restored public bootstrap while both local links stayed up. It loaded a third-party public Freenet app; the isolated Windows node with exactly that phone as its sole native peer fetched the app (HTTP 200, 26,876 bytes including the sandboxed HTML, 2.6 seconds). Two other contract requests had returned 503 before the successful control. This proves reverse contract delivery, not an internet proxy or a cache-miss speed benchmark.
+- The AP and isolated Windows processes were stopped; the dual-link phone retained its direct Wi-Fi interface and native process was observed running. After mobile data was also disabled, the user reported the second phone loaded and ran the same third-party app without a required remote-server startup. Application-specific multiplayer behavior was not tested. Temporary lab firewall rules were removed.
 
-## Local candidate record (December 31, 2026)
+## Remaining work
 
-- Core: `8b296fa6f89234705eac0fc56aedfd3fa5af20ee` (upstream v1.0.2 plus live routes).
-- Core executable SHA-256: `d8766e40607a3c3cb4bd25fe2487014def812ba33ddee4d03197f5d5a80a16dc`.
-- ARM64 ELF64 PIE, `/system/bin/linker64`, 16 KiB alignment on every LOAD segment.
-- APK: `FreenetMeshNative13.apk`, version code 13, `0.13-native-live-routes`, ARM64.
-- APK SHA-256: `0abfb64bd957f061ead308f4b9751ec486dafa131aca005f13287d140eb0e1bb`.
-- 140/140 Android unit tests, package alignment and v2 signature verified;
-  packaged core hash matched the original executable. Signing certificate
-  matches 0.12 and its original APK checksum remains unchanged.
-- Initial two-phone testing confirmed Samsung offline cold start, a live
-  authenticated Wi-Fi Direct peer, and recovery after failed association.
-  The tester reported fast, working browsing. Further physical continuity,
-  range, battery and multi-peer testing remains in progress.
+Automated reconnection after router loss, WAN handoff without restart, actual peer-count categories, concurrent hardware capabilities, guest isolation testing, and measured range/throughput/battery on multiple devices. The private router prototype currently admits only one manually pinned station. Do not deploy it as an open public AP or depend on it for emergency communications.

@@ -477,7 +477,6 @@ class NodeService : Service() {
     private suspend fun reconcilePolicy(startId: Int, explicitStart: Boolean) {
         try {
             val policy = NodePolicyRepository.state.value
-            val connectivity = connectivityMonitor.currentSnapshot()
             val active = nativeIsActive()
 
             if (policy.suspendedByUser) {
@@ -495,6 +494,15 @@ class NodeService : Service() {
                 }
                 return
             }
+
+            // A background/boot/policy entry point cannot request runtime
+            // permission. Wait for the foreground user to grant it.
+            if (!active && NodeRuntimePermissions.missing(this).isNotEmpty()) {
+                stopMesh()
+                publishControllerState(NodeRuntimePermissions.REQUIRED_MESSAGE)
+                return
+            }
+            val connectivity = connectivityMonitor.currentSnapshot()
 
             if (policy.power == NodePowerPolicy.Schedule) {
                 val now = System.currentTimeMillis()

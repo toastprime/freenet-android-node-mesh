@@ -366,6 +366,11 @@ class ConnectionLimitsTest {
         assertEquals(null, changelogLineIfUpdated("0.2.134.10", ""))
         assertEquals(null, changelogLineIfUpdated("0.2.134.10", "0.2.134.10"))
         assertEquals(AppChangelog.LINE, changelogLineIfUpdated("0.2.134.11", "0.2.134.10"))
+        assertEquals("Local-only Wi-Fi association starts before direct discovery to reduce radio contention.", changelogLineIfUpdated("0.17-native-router-lab", "0.16-native-router-lab"))
+        assertEquals("Recognize validated app-owned local-only Wi-Fi without treating it as internet; preserve pinned peer verification.", changelogLineIfUpdated("0.18-native-router-lab", "0.17-native-router-lab"))
+        assertEquals("Private router diagnostic: compare default and app-owned UDP source selection without transmitting data.", changelogLineIfUpdated("0.19-native-router-diagnostic", "0.18-native-router-lab"))
+        assertEquals("Experimental network-scoped native UDP for private router links, separate from the direct and internet socket.", changelogLineIfUpdated("0.20-native-scoped-router", "0.19-native-router-diagnostic"))
+        assertEquals("FreeMesh experimental build 0.21-native-router-lab. See the mesh fork's README for build-specific changes and test status.", changelogLineIfUpdated("0.21-native-router-lab", "0.20-native-scoped-router"))
         assertEquals(null, changelogLineIfUpdated(null, "0.2.134.10"))
     }
 

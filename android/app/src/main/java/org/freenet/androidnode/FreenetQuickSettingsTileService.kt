@@ -1,16 +1,13 @@
 package org.freenet.androidnode
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import androidx.core.content.ContextCompat
 
 /**
  * Quick Settings tile for toggling the Freenet node directly from Android's
@@ -32,7 +29,7 @@ class FreenetQuickSettingsTileService : TileService() {
             refreshTile()
             return
         }
-        if (!AlphaDisclaimerAcceptance.isAccepted(this) || !hasNotificationPermission()) {
+        if (!AlphaDisclaimerAcceptance.isAccepted(this) || NodeRuntimePermissions.missing(this).isNotEmpty()) {
             openApp()
             return
         }
@@ -54,13 +51,6 @@ class FreenetQuickSettingsTileService : TileService() {
         }
         tile.updateTile()
     }
-
-    private fun hasNotificationPermission(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
 
     @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun openApp() {

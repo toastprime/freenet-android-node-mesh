@@ -1,6 +1,6 @@
 # Building the native Mesh core
 
-Upstream: [freenet/freenet-core v1.0.2](https://github.com/freenet/freenet-core/tree/9350ed4417521b0a3fbd505045d2fd888ca38440), exact base commit `9350ed4417521b0a3fbd505045d2fd888ca38440`. The [patch](freenet-core-v1.0.2-live-routes.patch) reproduces the complete source changes in the locally tested native commit `8b296fa6f89234705eac0fc56aedfd3fa5af20ee` (including the fresh-contract continuity regression). This does not require an unpublished binary or a separate repository. Preserve the upstream AGPL license and notices.
+Upstream: [freenet/freenet-core v1.0.2](https://github.com/freenet/freenet-core/tree/9350ed4417521b0a3fbd505045d2fd888ca38440), exact base commit `9350ed4417521b0a3fbd505045d2fd888ca38440`. The [patch](freenet-core-v1.0.2-live-routes.patch) reproduces the complete source changes in the locally tested native commit `e967ef4512876f23df974507ed70d5d3680c8462` (including the fresh-contract continuity regression and the Android network-scoped UDP adapter). This does not require an unpublished binary or a separate repository. Preserve the upstream AGPL license and notices.
 
 ## Prepare the source
 
@@ -36,3 +36,14 @@ sha256sum "$MESH_REPO/android/app/src/main/jniLibs/arm64-v8a/libfreenet.so"
 Check for an AArch64 PIE executable with interpreter `/system/bin/linker64` and 16 KiB LOAD alignment. Use the resulting executable SHA-256 as the Gradle `liveCoreSha256` setting documented in the root README. The exact build hash depends on toolchain and build metadata; do not substitute the stock upstream Android binary.
 
 The tested binary was compiled using Rust 1.100.1 in an official Rust Linux container, NDK r28c, and a locked dependency graph. Native continuity tests use isolated Docker networks and a harmless test contract. The patch includes the test runner and route-catalog tests. Refer to the patched core's `docs/architecture/transport/local-mesh-route-lab.md`.
+
+## Windows build from the shared source
+
+Use the same patched checkout on a Windows x64 development host with Rust 1.100.1, the MSVC C++ toolchain and the upstream build prerequisites. For a native debug executable:
+
+```powershell
+cargo +1.100.1 build --locked -j 2 -p freenet --bin freenet
+Get-FileHash -LiteralPath target\debug\freenet.exe -Algorithm SHA256
+```
+
+The final shared core was compile-checked on Windows. The physical Windows test used the immediately preceding source revision, `8b296fa6f89234705eac0fc56aedfd3fa5af20ee`, with the same native live route protocol and compatible receiver; 0.20 adds Android-specific scoped sockets. The exact historical Windows patch is available in the 0.13 source tag. The Windows radio adapter is separate from the Rust engine. See the router laboratory notes. Do not treat a fresh Windows compilation of the final revision as physically tested until it is retested.

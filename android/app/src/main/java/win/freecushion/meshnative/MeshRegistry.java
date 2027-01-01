@@ -9,14 +9,16 @@ import org.freenet.androidnode.BuildConfig;
 /** The Android radio sidecar shares only live endpoint/public-key metadata with NodeService. */
 public final class MeshRegistry {
  public static final class Link {
-  public final String local,remote,key;public final int localPort,remotePort;
-  Link(String l,String r,String k,int lp,int rp){local=l;remote=r;key=k;localPort=lp;remotePort=rp;}
+  public final String local,remote,key;public final int localPort,remotePort;public final long network;
+  Link(String l,String r,String k,int lp,int rp){this(l,r,k,lp,rp,0);}
+  Link(String l,String r,String k,int lp,int rp,long n){local=l;remote=r;key=k;localPort=lp;remotePort=rp;network=n;}
   public String gateway(){return remote+":"+remotePort+","+key;}
-  public boolean equals(Object o){if(!(o instanceof Link))return false;Link x=(Link)o;return local.equals(x.local)&&remote.equals(x.remote)&&key.equals(x.key)&&localPort==x.localPort&&remotePort==x.remotePort;}
-  public int hashCode(){return Objects.hash(local,remote,key,localPort,remotePort);}
+  public boolean equals(Object o){if(!(o instanceof Link))return false;Link x=(Link)o;return local.equals(x.local)&&remote.equals(x.remote)&&key.equals(x.key)&&localPort==x.localPort&&remotePort==x.remotePort&&network==x.network;}
+  public int hashCode(){return Objects.hash(local,remote,key,localPort,remotePort,network);}
  }
  private static final MeshLinkTable links=new MeshLinkTable();private static Runnable listener;private static boolean enabled;private static int port=31388;
  private static LiveMeshRoutePublisher routePublisher;
+ private static boolean multiInterface;
  private static final Map<Link,Long> verified=new HashMap<>();
  private static volatile boolean wanUsable;
  public static void setWanUsable(boolean usable){wanUsable=usable;}
@@ -46,7 +48,7 @@ public final class MeshRegistry {
  public static void start(Context c,int desiredPort)throws IOException{
   synchronized(MeshRegistry.class){if(enabled)return;if(desiredPort<1024||desiredPort>65535||desiredPort==8089)throw new IllegalArgumentException("Invalid mesh UDP port");
    if(BuildConfig.LIVE_MESH_CORE){ensureRouteFile(c);links.clear();verified.clear();if(!publishSnapshotLocked())throw new IOException("Private mesh route file unavailable");}
-   port=desiredPort;enabled=true;}
+   port=desiredPort;multiInterface=BuildConfig.LIVE_MESH_CORE&&RouterLabSettings.enabled(c);enabled=true;}
   try{c.startForegroundService(PeerService.startIntent(c,true));}catch(RuntimeException e){synchronized(MeshRegistry.class){enabled=false;}throw e;}
  }
  public static void stop(Context c){
@@ -56,7 +58,7 @@ public final class MeshRegistry {
  static boolean publish(Object session,Link proposed){
   Runnable notify;boolean accepted=true;
   synchronized(MeshRegistry.class){
-   if(!enabled)return false;MeshLinkTable.Admission admission=links.admit(session,proposed);if(admission==MeshLinkTable.Admission.REJECTED)return false;
+   if(!enabled)return false;MeshLinkTable.Admission admission=links.admit(session,proposed,multiInterface);if(admission==MeshLinkTable.Admission.REJECTED)return false;
    if(BuildConfig.LIVE_MESH_CORE){verified.put(proposed,SystemClock.elapsedRealtime());if(!publishSnapshotLocked()){links.clear(session);verified.remove(proposed);publishSnapshotLocked();accepted=false;}}
    if(admission==MeshLinkTable.Admission.UNCHANGED&&accepted)return true;notify=listener;
   }

@@ -2,8 +2,9 @@ package win.freecushion.meshnative;
 import android.content.Context;import java.io.*;import java.net.*;import java.security.*;import java.security.spec.*;import javax.crypto.KeyAgreement;import java.nio.charset.StandardCharsets;import java.util.*;
 /** Link control only: upstream NodeService owns the single actual native Freenet process. */
 final class NativeSession {
- private final Context context;private final int port;private String localKey="",peerKey="",state="Connecting nearby peer";private InetAddress here,there;private int peerPort;private boolean closed;
- NativeSession(Context c){context=c.getApplicationContext();port=MeshRegistry.port();}
+ private final Context context;private final int port;private final long network;private String localKey="",peerKey="",state="Connecting nearby peer";private InetAddress here,there;private int peerPort;private boolean closed;
+ NativeSession(Context c){this(c,MeshRegistry.port(),0);}
+ NativeSession(Context c,int p,long n){context=c.getApplicationContext();port=p;network=n;}
  synchronized String status(){return state;}
  synchronized NativeWire outgoing()throws IOException{
   if(closed)throw new IOException("Session closed");
@@ -19,7 +20,7 @@ final class NativeSession {
   if(closed||here==null)throw new IOException("Closed or incomplete mesh route");
   if(localKey.isEmpty())try{localKey=stockIdentity(context);}catch(Exception e){state="Mesh identity unavailable";throw new IOException("Mesh identity unavailable",e);}
   if(peerKey.isEmpty()||localKey.equals(peerKey)){state="Missing or duplicate peer identity";throw new IOException(state);}
-  if(!MeshRegistry.publish(this,new MeshRegistry.Link(here.getHostAddress(),there.getHostAddress(),peerKey,port,peerPort))){
+  if(!MeshRegistry.publish(this,new MeshRegistry.Link(here.getHostAddress(),there.getHostAddress(),peerKey,port,peerPort,network))){
    state="Mesh route refused";throw new IOException(state);
   }
   state="Mesh connected";

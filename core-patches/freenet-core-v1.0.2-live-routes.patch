@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
-index e746a7016542f6711f2faabf7bd32e10f80ec3b5..79d208f3e2f625fe1ae0bc1d9c4a4e954c1f5ce4 100644
+index e746a7016..79d208f3e 100644
 --- a/crates/core/src/config.rs
 +++ b/crates/core/src/config.rs
 @@ -1729,6 +1729,16 @@ impl ConfigArgs {
@@ -41,7 +41,7 @@ index e746a7016542f6711f2faabf7bd32e10f80ec3b5..79d208f3e2f625fe1ae0bc1d9c4a4e95
                      Gateways { gateways: vec![] }
                  }
 diff --git a/crates/core/src/message.rs b/crates/core/src/message.rs
-index 8bb7e8eb336036068d8730d934a7ee8a53e83f5e..7df15891a3da766774f24047a4c9309de809d973 100755
+index 8bb7e8eb3..7df15891a 100755
 --- a/crates/core/src/message.rs
 +++ b/crates/core/src/message.rs
 @@ -1070,6 +1070,9 @@ pub(crate) enum NodeEvent {
@@ -76,7 +76,7 @@ index 8bb7e8eb336036068d8730d934a7ee8a53e83f5e..7df15891a3da766774f24047a4c9309d
                  write!(f, "DropStaleGatewayLink (from {addr})")
              }
 diff --git a/crates/core/src/node.rs b/crates/core/src/node.rs
-index 66673b34499e8ab2f883b5d65fa9bfb5e5f26e06..3d7e7169b744fabbd03b1bafdb7abeb161da7584 100644
+index 66673b344..3d7e7169b 100644
 --- a/crates/core/src/node.rs
 +++ b/crates/core/src/node.rs
 @@ -118,6 +118,8 @@ pub(crate) use op_state_manager::{
@@ -99,10 +99,10 @@ index 66673b34499e8ab2f883b5d65fa9bfb5e5f26e06..3d7e7169b744fabbd03b1bafdb7abeb1
              )
 diff --git a/crates/core/src/node/live_mesh_driver.rs b/crates/core/src/node/live_mesh_driver.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd00bdf5c7a
+index 000000000..c7696696e
 --- /dev/null
 +++ b/crates/core/src/node/live_mesh_driver.rs
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,209 @@
 +//! Experimental local-only radio route input. It is opt-in via a private file
 +//! path inherited from the node launcher; no HTTP/WS management API is exposed.
 +use std::collections::BTreeMap;
@@ -121,6 +121,7 @@ index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd0
 +use crate::operations::connect::{ConnectMsg, native::DialTransport};
 +use crate::ring::PeerKeyLocation;
 +use crate::transport::{NatAttemptOrigin, TransportPublicKey};
++use crate::transport::scoped_mesh::{self, Binding};
 +
 +const POLL: Duration = Duration::from_secs(2);
 +const REFRESH_LEASE: Duration = Duration::from_secs(60);
@@ -142,9 +143,21 @@ index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd0
 +    )
 +}
 +
++fn binding(route: LocalRoute) -> Option<Binding> {
++    Some(Binding { local: route.local, remote: route.remote, network: route.network? })
++}
++
 +/// UDP connect alone sends no packets. Require the OS to select the
 +/// advertised radio source before giving a private address to the core.
 +fn uses_radio_interface(route: LocalRoute) -> bool {
++    if let Some(scoped) = binding(route) {
++        // The scoped socket must be admitted before native handshake begins.
++        // Non-Android or invalid handles fail closed; no default route fallback.
++        let Some(default_port) = scoped_mesh::configured_default_port() else {
++            return false;
++        };
++        return scoped_mesh::registry().admit(scoped, default_port).is_ok();
++    }
 +    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
 +        .and_then(|socket| {
 +            socket.connect(route.remote)?;
@@ -179,6 +192,9 @@ index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd0
 +                        refreshed = now;
 +                        for route in delta.removed {
 +                            attempts.remove(&route);
++                            if let Some(binding) = binding(route) {
++                                scoped_mesh::registry().retire(binding);
++                            }
 +                            retired.insert(route, now);
 +                        }
 +                        for route in delta.added {
@@ -193,12 +209,25 @@ index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd0
 +        if now.duration_since(refreshed) >= REFRESH_LEASE {
 +            for route in routes.expire() {
 +                attempts.remove(&route);
++                if let Some(binding) = binding(route) {
++                    scoped_mesh::registry().retire(binding);
++                }
 +                retired.insert(route, now);
 +            }
 +        }
 +        // Keep a bounded-duration retirement tombstone to clean up a late
 +        // handshake, including one still in flight when discovery removed it.
-+        retired.retain(|_, removed| now.duration_since(*removed) < RETIRE_LEASE);
++        retired.retain(|route, removed| {
++            let pending = manager.ring.connection_manager.has_connection_or_pending(SocketAddr::V4(route.remote));
++            let replacing = routes.current().any(|next| next.remote == route.remote && next.key == route.key);
++            let keep = pending || (!replacing && now.duration_since(*removed) < RETIRE_LEASE);
++            if !keep {
++                if let Some(binding) = binding(*route) {
++                    scoped_mesh::registry().forget_retired(binding);
++                }
++            }
++            keep
++        });
 +        for route in retired.keys().copied() {
 +            let expected = peer(route);
 +            if manager
@@ -213,6 +242,18 @@ index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd0
 +        }
 +        for route in routes.current() {
 +            let expected = peer(route);
++            // Do not revive the same identity/address while an old network
++            // handle's connection is still being retired.
++            if retired.keys().any(|old| old.remote == route.remote && old.key == route.key) {
++                continue;
++            }
++            // A scoped receive error may have invalidated only this socket.
++            // Restore it for the exact existing peer, never for an alternate WAN route.
++            if route.network.is_some()
++                && manager.ring.connection_manager.get_peer_by_addr(SocketAddr::V4(route.remote)).as_ref() == Some(&expected)
++            {
++                let _ = uses_radio_interface(route);
++            }
 +            // If the identity already has a live connection (including a
 +            // WAN connection), preserve it and do not initiate a duplicate.
 +            if manager
@@ -273,10 +314,10 @@ index 0000000000000000000000000000000000000000..d38a4e7f010ac5dba0e5219bdd5c1cd0
 +}
 diff --git a/crates/core/src/node/live_mesh_routes.rs b/crates/core/src/node/live_mesh_routes.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e868597a8
+index 000000000..c853f94f3
 --- /dev/null
 +++ b/crates/core/src/node/live_mesh_routes.rs
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,404 @@
 +//! An opt-in, bounded catalog for local radio routes. A snapshot belongs to the
 +//! Android discovery session, not the Internet gateway list. This module is
 +//! deliberately independent of the node lifecycle and of transport I/O.
@@ -314,8 +355,7 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +    std::str::from_utf8(&bytes)
 +        .ok()
 +        .and_then(|text| text.lines().next())
-+        .and_then(|line| line.strip_prefix("fmesh1 "))
-+        .is_some_and(|revision| revision.parse::<u64>().is_ok())
++        .is_some_and(|line| header(line).is_some())
 +}
 +
 +#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -323,6 +363,8 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +    pub(crate) local: SocketAddrV4,
 +    pub(crate) remote: SocketAddrV4,
 +    pub(crate) key: [u8; 32],
++    // Opaque Android Network handle supplied by the trusted local launcher, never a remote peer.
++    pub(crate) network: Option<u64>,
 +}
 +
 +#[derive(Debug, Eq, PartialEq)]
@@ -334,6 +376,7 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +    Duplicate,
 +    TooMany,
 +    Stale,
++    InvalidNetwork,
 +}
 +
 +#[derive(Debug, Eq, PartialEq)]
@@ -396,6 +439,16 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +    matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()) && actual == Some(expected)
 +}
 +
++fn header(line: &str) -> Option<(bool, u64)> {
++    if let Some(value) = line.strip_prefix("fmesh1 ") {
++        return value.parse().ok().map(|revision| (false, revision));
++    }
++    if let Some(value) = line.strip_prefix("fmesh2 ") {
++        return value.parse().ok().map(|revision| (true, revision));
++    }
++    None
++}
++
 +fn parse(
 +    bytes: &[u8],
 +    own_key: [u8; 32],
@@ -405,13 +458,13 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +    }
 +    let text = std::str::from_utf8(bytes).map_err(|_| RouteError::InvalidHeader)?;
 +    let mut lines = text.lines();
-+    let revision = lines
++    let (scoped, revision) = lines
 +        .next()
-+        .and_then(|header| header.strip_prefix("fmesh1 "))
-+        .and_then(|value| value.parse::<u64>().ok())
++        .and_then(header)
 +        .ok_or(RouteError::InvalidHeader)?;
 +    let mut routes = BTreeMap::new();
 +    let mut endpoints = BTreeSet::new();
++    let mut scoped_ports = BTreeSet::new();
 +    for line in lines {
 +        if routes.len() == MAX_ROUTES {
 +            return Err(RouteError::TooMany);
@@ -420,6 +473,16 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +        let local = endpoint(fields.next())?;
 +        let remote = endpoint(fields.next())?;
 +        let key = key_bytes(fields.next().ok_or(RouteError::InvalidKey)?)?;
++        let network = if scoped {
++            let value = fields.next().ok_or(RouteError::InvalidNetwork)?
++                .parse::<u64>().map_err(|_| RouteError::InvalidNetwork)?;
++            (value != 0).then_some(value)
++        } else {
++            None
++        };
++        if network.is_some() && !scoped_ports.insert(local.port()) {
++            return Err(RouteError::Duplicate);
++        }
 +        if fields.next().is_some() || local.ip() == remote.ip() || key == own_key {
 +            return Err(RouteError::InvalidEndpoint);
 +        }
@@ -429,7 +492,11 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +        if !endpoints.insert(remote) || routes.contains_key(&key) {
 +            return Err(RouteError::Duplicate);
 +        }
-+        routes.insert(key, LocalRoute { local, remote, key });
++        routes.insert(key, LocalRoute { local, remote, key, network });
++    }
++    // A managed socket has its own port, never one used by an ordinary route.
++    if routes.values().any(|r| r.network.is_none() && scoped_ports.contains(&r.local.port())) {
++        return Err(RouteError::Duplicate);
 +    }
 +    Ok((revision, routes))
 +}
@@ -480,6 +547,36 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +            "192.168.49.1:42924 192.168.49.{last}:56660 {}\n",
 +            format!("{key:02x}").repeat(32)
 +        )
++    }
++
++    #[test]
++    fn managed_handle_handover_is_a_local_route_change() {
++        let mut catalog = LocalRoutes::default();
++        let direct = format!("{} 0\n", entry(2, 1).trim_end());
++        let key = "02".repeat(32);
++        let managed = format!("192.168.137.2:42925 192.168.137.1:31389 {key}");
++        let a = format!("fmesh2 1\n{direct}{managed} 123\n");
++        let first = catalog.replace(a.as_bytes(), [9; 32]).unwrap();
++        assert_eq!(first.added.len(), 2);
++        let b = format!("fmesh2 2\n{direct}{managed} 456\n");
++        let change = catalog.replace(b.as_bytes(), [9; 32]).unwrap();
++        assert_eq!(change.removed.len(), 1);
++        assert_eq!(change.added.len(), 1);
++        assert_eq!(change.removed[0].network, Some(123));
++        assert_eq!(change.added[0].network, Some(456));
++        assert!(catalog.current().any(|route| route.network.is_none()));
++    }
++
++    #[test]
++    fn rejects_missing_handle_and_scoped_port_collision() {
++        let mut catalog = LocalRoutes::default();
++        let direct = format!("{} 0\n", entry(2, 1).trim_end());
++        let key = "02".repeat(32);
++        let managed = format!("192.168.137.2:42924 192.168.137.1:31389 {key}");
++        let missing = format!("fmesh2 1\n{managed}\n");
++        assert_eq!(catalog.replace(missing.as_bytes(), [9; 32]), Err(RouteError::InvalidNetwork));
++        let conflict = format!("fmesh2 1\n{direct}{managed} 123\n");
++        assert_eq!(catalog.replace(conflict.as_bytes(), [9; 32]), Err(RouteError::Duplicate));
 +    }
 +
 +    #[test]
@@ -626,7 +723,7 @@ index 0000000000000000000000000000000000000000..44bae5a9e33b7749030c1d43bed4bc0e
 +    }
 +}
 diff --git a/crates/core/src/node/network_bridge/p2p_protoc.rs b/crates/core/src/node/network_bridge/p2p_protoc.rs
-index efce12fbce3c9942ef272d32789d80cffacdd6fe..e6610ba3ebe11e5499629e4eef5467709cf6fb7a 100755
+index efce12fbc..e6610ba3e 100755
 --- a/crates/core/src/node/network_bridge/p2p_protoc.rs
 +++ b/crates/core/src/node/network_bridge/p2p_protoc.rs
 @@ -3077,6 +3077,24 @@ impl P2pConnManager {
@@ -655,7 +752,7 @@ index efce12fbce3c9942ef272d32789d80cffacdd6fe..e6610ba3ebe11e5499629e4eef546770
                                  // Checked here, not only by the sender: the
                                  // gateway may have become a ring connection
 diff --git a/crates/core/src/node/p2p_impl.rs b/crates/core/src/node/p2p_impl.rs
-index c68e32174554dbcd6e237b953a786489bae7593e..3508078bccced118ad57a42d1517d2f3ccdd8a73 100644
+index c68e32174..3508078bc 100644
 --- a/crates/core/src/node/p2p_impl.rs
 +++ b/crates/core/src/node/p2p_impl.rs
 @@ -723,7 +723,12 @@ impl NodeP2P {
@@ -696,9 +793,375 @@ index c68e32174554dbcd6e237b953a786489bae7593e..3508078bccced118ad57a42d1517d2f3
          let f = self.conn_manager.run_event_listener(
              self.op_manager.clone(),
              self.client_wait_for_transaction,
+diff --git a/crates/core/src/transport.rs b/crates/core/src/transport.rs
+index 3df1665d1..9540b26ac 100644
+--- a/crates/core/src/transport.rs
++++ b/crates/core/src/transport.rs
+@@ -219,6 +219,7 @@ pub mod connection_handler;
+ mod crypto;
+ pub(crate) mod demux;
+ pub(crate) mod egress_cap;
++pub(crate) mod scoped_mesh;
+ pub mod in_memory_socket;
+ pub(crate) mod join_versions;
+ /// A NAT for the in-memory network (filtering only), used by NAT simulations.
+@@ -1127,6 +1128,7 @@ fn send_to_blocking_mapped(
+ pub struct UdpTransportSocket {
+     sock: UdpSocket,
+     is_ipv6: bool,
++    scoped: Option<std::sync::Arc<scoped_mesh::ScopedSockets>>,
+ }
+ 
+ impl UdpTransportSocket {
+@@ -1154,14 +1156,43 @@ impl Socket for UdpTransportSocket {
+         Ok(Self {
+             sock: bind_udp(addr).await?,
+             is_ipv6: addr.is_ipv6(),
++            scoped: (scoped_mesh::configured_default_port() == Some(addr.port()))
++                .then(|| scoped_mesh::registry().clone()),
+         })
+     }
+ 
+     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+-        Socket::recv_from(&self.sock, buf).await
++        let Some(scoped) = &self.scoped else {
++            return Socket::recv_from(&self.sock, buf).await;
++        };
++        loop {
++            let (target, ready) = tokio::select! {
++                packet = Socket::recv_from(&self.sock, buf) => {
++                    let (length, from) = packet?;
++                    if scoped.is_managed(from) { continue; }
++                    return Ok((length, from));
++                }
++                managed = scoped.readable() => managed,
++            };
++            if !scoped.is_current(target, &ready) { continue; }
++            match ready.try_recv(buf) {
++                Ok(length) => {
++                    if scoped.is_current(target, &ready) { return Ok((length, target)); }
++                }
++                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
++                Err(_) => scoped.invalidate_current(target, &ready),
++            }
++        }
+     }
+ 
+     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
++        if let Some(scoped) = &self.scoped {
++            if let Some(socket) = scoped.select(target)? {
++                let sent = socket.send(buf).await?;
++                metrics::TRANSPORT_METRICS.record_packet_sent(target, sent as u64);
++                return Ok(sent);
++            }
++        }
+         let mapped_target = map_addr_for_send(self.is_ipv6, target);
+         let result = self.sock.send_to(buf, mapped_target).await;
+         if let Ok(bytes) = result {
+@@ -1173,11 +1204,37 @@ impl Socket for UdpTransportSocket {
+     }
+ 
+     fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
++        if let Some(scoped) = &self.scoped {
++            if scoped.is_managed(target) {
++                let mut backoff_us = 1;
++                loop {
++                    let socket = scoped.select(target)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
++                    match socket.try_send(buf) {
++                        Ok(sent) => {
++                            metrics::TRANSPORT_METRICS.record_packet_sent(target, sent as u64);
++                            return Ok(sent);
++                        }
++                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
++                            std::thread::sleep(std::time::Duration::from_micros(backoff_us));
++                            backoff_us = (backoff_us * 2).min(1000);
++                        }
++                        Err(error) => return Err(error),
++                    }
++                }
++            }
++        }
+         // Same as the `UdpSocket` impl, minus the per-call getsockname.
+         send_to_blocking_mapped(&self.sock, buf, target, self.is_ipv6)
+     }
+ 
+     fn try_send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
++        if let Some(scoped) = &self.scoped {
++            if let Some(socket) = scoped.select(target)? {
++                let sent = socket.try_send(buf)?;
++                metrics::TRANSPORT_METRICS.record_packet_sent(target, sent as u64);
++                return Ok(sent);
++            }
++        }
+         try_send_to_mapped(&self.sock, buf, target, self.is_ipv6)
+     }
+ 
+diff --git a/crates/core/src/transport/scoped_mesh.rs b/crates/core/src/transport/scoped_mesh.rs
+new file mode 100644
+index 000000000..0b1efbdfd
+--- /dev/null
++++ b/crates/core/src/transport/scoped_mesh.rs
+@@ -0,0 +1,257 @@
++//! Network-scoped UDP sockets for authenticated local mesh links. A scoped
++//! endpoint never falls back to the default network, even during retirement.
++use std::collections::BTreeMap;
++use std::io;
++use std::net::{SocketAddr, SocketAddrV4};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use futures::stream::{FuturesUnordered, StreamExt};
++// Implementation of the production Socket trait, not a second transport path.
++use super::UdpSocket;
++use tokio::sync::watch;
++
++const MAX_ENTRIES: usize = 64;
++
++// Explicit opt-in: one production listener per spawned Android node process.
++pub(crate) fn configured_default_port() -> Option<u16> {
++    if !cfg!(target_os = "android") || std::env::var_os("FREENET_LOCAL_MESH_ROUTES").is_none() {
++        return None;
++    }
++    std::env::var("FREENET_LOCAL_MESH_NATIVE_PORT").ok()?.parse::<u16>()
++        .ok().filter(|port| *port >= 1024)
++}
++
++pub(crate) fn registry() -> &'static Arc<ScopedSockets> {
++    static ROUTES: OnceLock<Arc<ScopedSockets>> = OnceLock::new();
++    ROUTES.get_or_init(|| Arc::new(ScopedSockets::default()))
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) struct Binding {
++    pub(crate) local: SocketAddrV4,
++    pub(crate) remote: SocketAddrV4,
++    pub(crate) network: u64,
++}
++
++#[derive(Debug)]
++struct Entry {
++    binding: Binding,
++    socket: Option<Arc<UdpSocket>>,
++}
++
++#[derive(Debug)]
++pub(crate) struct ScopedSockets {
++    entries: Mutex<BTreeMap<SocketAddr, Entry>>,
++    change: watch::Sender<u64>,
++}
++
++impl Default for ScopedSockets {
++    fn default() -> Self {
++        Self {
++            entries: Mutex::new(BTreeMap::new()),
++            change: watch::channel(0).0,
++        }
++    }
++}
++
++fn unavailable() -> io::Error {
++    io::Error::new(io::ErrorKind::NotConnected, "managed mesh socket unavailable")
++}
++
++#[cfg(target_os = "android")]
++fn bind_network(socket: &socket2::Socket, network: u64) -> io::Result<()> {
++    use std::os::fd::AsRawFd;
++    #[link(name = "android")]
++    unsafe extern "C" {
++        fn android_setsocknetwork(network: u64, fd: std::ffi::c_int) -> std::ffi::c_int;
++    }
++    if network == 0 {
++        return Err(unavailable());
++    }
++    // SAFETY: handle from the app-private launcher; the descriptor is valid,
++    // uniquely owned, and not yet connected. No pointer crosses the FFI.
++    if unsafe { android_setsocknetwork(network, socket.as_raw_fd()) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++#[cfg(not(target_os = "android"))]
++fn bind_network(_socket: &socket2::Socket, _network: u64) -> io::Result<()> {
++    Err(io::Error::new(io::ErrorKind::Unsupported, "Android network handles are not supported"))
++}
++
++fn open(binding: Binding, select_network: impl FnOnce(&socket2::Socket, u64) -> io::Result<()>) -> io::Result<Arc<UdpSocket>> {
++    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
++    select_network(&socket, binding.network)?;
++    socket.bind(&SocketAddr::V4(binding.local).into())?;
++    socket.connect(&SocketAddr::V4(binding.remote).into())?;
++    if socket.local_addr()?.as_socket() != Some(SocketAddr::V4(binding.local)) {
++        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "unexpected mesh source"));
++    }
++    socket.set_nonblocking(true)?;
++    let socket: std::net::UdpSocket = socket.into();
++    Ok(Arc::new(UdpSocket::from_std(socket)?))
++}
++
++impl ScopedSockets {
++    fn changed(&self) {
++        self.change.send_modify(|revision| *revision = revision.wrapping_add(1));
++    }
++
++    /// Reserve the endpoint before validating the OS handle. Fail closed if
++    /// binding fails; a caller can retry on a later verified route renewal.
++    pub(crate) fn admit(&self, binding: Binding, default_port: u16) -> io::Result<()> {
++        self.admit_with(binding, default_port, bind_network)
++    }
++
++    fn admit_with(&self, binding: Binding, default_port: u16, select_network: impl FnOnce(&socket2::Socket, u64) -> io::Result<()>) -> io::Result<()> {
++        let target = SocketAddr::V4(binding.remote);
++        let mut entries = self.entries.lock().expect("scoped route lock");
++        if let Some(entry) = entries.get(&target) {
++            if entry.binding == binding && entry.socket.is_some() {
++                return Ok(());
++            }
++        } else if entries.len() >= MAX_ENTRIES {
++            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "scoped route table full"));
++        }
++        // Drop only the replaced route; another route cannot use the same port.
++        entries.insert(target, Entry { binding, socket: None });
++        self.changed();
++        if binding.network == 0 || binding.local.port() == default_port || binding.local.port() < 1024 {
++            return Err(unavailable());
++        }
++        let socket = open(binding, select_network)?;
++        entries.get_mut(&target).expect("reserved route").socket = Some(socket);
++        self.changed();
++        Ok(())
++    }
++
++    /// Only a matching old binding can retire the socket. Keep a blocking
++    /// tombstone until the connection manager has retired its old handshake.
++    pub(crate) fn retire(&self, binding: Binding) {
++        let mut entries = self.entries.lock().expect("scoped route lock");
++        if let Some(entry) = entries.get_mut(&SocketAddr::V4(binding.remote)) {
++            if entry.binding == binding {
++                entry.socket = None;
++                self.changed();
++            }
++        }
++    }
++
++    pub(crate) fn forget_retired(&self, binding: Binding) {
++        let mut entries = self.entries.lock().expect("scoped route lock");
++        let target = SocketAddr::V4(binding.remote);
++        if entries.get(&target).is_some_and(|entry| entry.binding == binding && entry.socket.is_none()) {
++            entries.remove(&target);
++            self.changed();
++        }
++    }
++
++    pub(crate) fn select(&self, target: SocketAddr) -> io::Result<Option<Arc<UdpSocket>>> {
++        self.entries.lock().expect("scoped route lock").get(&target)
++            .map(|entry| entry.socket.clone().ok_or_else(unavailable))
++            .transpose()
++    }
++
++    pub(crate) fn is_managed(&self, target: SocketAddr) -> bool {
++        self.entries.lock().expect("scoped route lock").contains_key(&target)
++    }
++
++    pub(crate) fn is_current(&self, target: SocketAddr, socket: &Arc<UdpSocket>) -> bool {
++        self.select(target).is_ok_and(|current| current.is_some_and(|current| Arc::ptr_eq(&current, socket)))
++    }
++
++    pub(crate) fn invalidate_current(&self, target: SocketAddr, socket: &Arc<UdpSocket>) {
++        let mut entries = self.entries.lock().expect("scoped route lock");
++        if let Some(entry) = entries.get_mut(&target) {
++            if entry.socket.as_ref().is_some_and(|current| Arc::ptr_eq(current, socket)) {
++                entry.socket = None;
++                self.changed();
++            }
++        }
++    }
++
++    /// Wait for only a current managed socket to become readable. Watch updates
++    /// wake the same listener; no background polling or packet copying.
++    pub(crate) async fn readable(&self) -> (SocketAddr, Arc<UdpSocket>) {
++        let mut revision = self.change.subscribe();
++        loop {
++            let sockets: Vec<_> = self.entries.lock().expect("scoped route lock").iter()
++                .filter_map(|(target, entry)| Some((*target, entry.socket.clone()?))).collect();
++            let mut reads = FuturesUnordered::new();
++            for (target, socket) in sockets {
++                reads.push(async move {
++                    let result = socket.readable().await;
++                    (target, socket, result)
++                });
++            }
++            if reads.is_empty() {
++                let _ = revision.changed().await;
++                continue;
++            }
++            tokio::select! {
++                _ = revision.changed() => continue,
++                result = reads.next() => {
++                    if let Some((target, socket, Ok(()))) = result {
++                        if self.is_current(target, &socket) { return (target, socket); }
++                    } else {
++                        // A failed/vanished interface must not spin the listener.
++                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn exact_peer_io_and_retirement_do_not_touch_other_socket() {
++        let scopes = ScopedSockets::default();
++        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++        let port = probe.local_addr().unwrap().port();
++        drop(probe);
++        let binding = Binding {
++            local: SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port),
++            remote: match peer.local_addr().unwrap() { SocketAddr::V4(v) => v, _ => unreachable!() },
++            network: 123,
++        };
++        scopes.admit_with(binding, other.local_addr().unwrap().port(), |_, _| Ok(())).unwrap();
++        let remote = SocketAddr::V4(binding.remote);
++        let socket = scopes.select(remote).unwrap().unwrap();
++        socket.send(b"out").await.unwrap();
++        let mut buf = [0; 8];
++        let (n, from) = peer.recv_from(&mut buf).await.unwrap();
++        assert_eq!((&buf[..n], from), (&b"out"[..], SocketAddr::V4(binding.local)));
++        peer.send_to(b"in", binding.local).await.unwrap();
++        let (from, ready) = tokio::time::timeout(std::time::Duration::from_secs(1), scopes.readable()).await.unwrap();
++        assert_eq!(from, remote);
++        let n = ready.try_recv(&mut buf).unwrap();
++        assert_eq!(&buf[..n], b"in");
++        scopes.retire(binding);
++        assert!(scopes.select(remote).is_err());
++        assert!(!scopes.is_current(remote, &socket));
++        assert!(scopes.select(other.local_addr().unwrap()).unwrap().is_none());
++        scopes.forget_retired(binding);
++        assert!(!scopes.is_managed(remote));
++    }
++
++    #[tokio::test]
++    async fn failed_os_binding_never_falls_back() {
++        let scopes = ScopedSockets::default();
++        let binding = Binding {
++            local: "192.168.137.2:41900".parse().unwrap(),
++            remote: "192.168.137.1:31389".parse().unwrap(),
++            network: 123,
++        };
++        assert!(scopes.admit_with(binding, 31388, |_, _| Err(unavailable())).is_err());
++        assert!(scopes.select(SocketAddr::V4(binding.remote)).is_err());
++        assert!(scopes.select("192.168.49.2:31388".parse().unwrap()).unwrap().is_none());
++    }
++}
 diff --git a/docs/architecture/transport/local-mesh-route-lab.md b/docs/architecture/transport/local-mesh-route-lab.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..b10f3cd7ed2a65f83c9023b3563528c4bb8c347b
+index 000000000..b10f3cd7e
 --- /dev/null
 +++ b/docs/architecture/transport/local-mesh-route-lab.md
 @@ -0,0 +1,111 @@
@@ -815,7 +1278,7 @@ index 0000000000000000000000000000000000000000..b10f3cd7ed2a65f83c9023b3563528c4
 +phone routing, or the Android integration.
 diff --git a/scripts/live-mesh-docker-test.cjs b/scripts/live-mesh-docker-test.cjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e4007c80fe7574494a8e51c71f61062e6c625c2
+index 000000000..0e4007c80
 --- /dev/null
 +++ b/scripts/live-mesh-docker-test.cjs
 @@ -0,0 +1,210 @@

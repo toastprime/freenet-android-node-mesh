@@ -16,6 +16,7 @@ public final class PeerService extends Service {
     private final Handler main=new Handler(Looper.getMainLooper());
     private WifiDirectRadio radio;
     private MeshTransport transport;
+    private StationTransport station;
     private MeshRoundTrip.Identity identity;
     private MeshDirectory directory;
     private MeshTransport.Group group;
@@ -23,6 +24,8 @@ public final class PeerService extends Service {
     private long wakeRenewedAt;
     private int transportEpoch;
     private boolean foreground,stopping;
+    private final StationStartupGate radioStartup=new StationStartupGate();
+    private final Runnable startRadio=this::startRadioOnce;
     private String detail="Idle";
     private final BroadcastReceiver receiver=new BroadcastReceiver(){
         @Override public void onReceive(Context context,Intent intent){
@@ -54,11 +57,22 @@ public final class PeerService extends Service {
                     public void groupLost(){closeTransport();show("Direct group lost; recovering");}
                     public void stopped(String message){show(message);stopSelf();}
                 });
-            startupWake();radio.start();
+            boolean deferDirect=RouterLabSettings.enabled(this)&&RouterLabSettings.managed(this);
+            if(RouterLabSettings.enabled(this)){
+                try{station=new StationTransport(this,()->main.post(()->{if(!stopping){routingWake();show("Authenticated upstream mesh route");}}),()->main.post(startRadio));station.start();}
+                catch(Exception error){android.util.Log.i("FreenetMeshStation","Private upstream unavailable");deferDirect=false;}
+            }
+            startupWake();
+            if(deferDirect){show("Requesting local-only Wi-Fi before direct discovery");main.postDelayed(startRadio,35_000);}
+            else startRadioOnce();
         }catch(Exception error){
             show("Mesh startup unavailable: "+error.getClass().getSimpleName());stopSelf();
         }
         return START_NOT_STICKY;
+    }
+    private void startRadioOnce(){
+        if(stopping||radio==null||!radioStartup.release())return;
+        main.removeCallbacks(startRadio);radio.start();
     }
     private void onGroup(MeshTransport.Group snapshot,MeshDirectory.Candidate intended){
         if(stopping)return;
@@ -98,7 +112,7 @@ public final class PeerService extends Service {
         if(foreground)getSystemService(NotificationManager.class).notify(NOTICE,notification());
     }
     @Override public void onDestroy(){
-        stopping=true;if(radio!=null){radio.stop();radio=null;}closeTransport();
+        stopping=true;radioStartup.stop();main.removeCallbacks(startRadio);if(station!=null){station.close();station=null;}if(radio!=null){radio.stop();radio=null;}closeTransport();
         releaseWake();wake=null;
         if(foreground){foreground=false;stopForeground(STOP_FOREGROUND_REMOVE);}
         try{unregisterReceiver(receiver);}catch(IllegalArgumentException ignored){}

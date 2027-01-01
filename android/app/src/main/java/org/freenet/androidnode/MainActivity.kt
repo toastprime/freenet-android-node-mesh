@@ -1,10 +1,7 @@
 package org.freenet.androidnode
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -197,7 +194,9 @@ private fun NodeScreen(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val drawerScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
-    var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingPermissionAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var permissionRequestInFlight by rememberSaveable { mutableStateOf(false) }
+    var initialPermissionCheckDone by rememberSaveable { mutableStateOf(false) }
     var drawerSection by rememberSaveable { mutableStateOf(DrawerSection.Main) }
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var showSites by rememberSaveable { mutableStateOf(false) }
@@ -241,48 +240,41 @@ private fun NodeScreen(
         awaitingExternalConfigEdit = false
     }
 
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            pendingNotificationAction?.invoke()
+    val runtimePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        val action = pendingPermissionAction
+        pendingPermissionAction = null
+        permissionRequestInFlight = false
+        if (NodeRuntimePermissions.missing(context).isEmpty()) {
+            action?.invoke()
         } else {
-            nodeViewModel.reportNotificationPermissionRequired()
-        }
-        pendingNotificationAction = null
-    }
-
-    var pendingMeshAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val meshPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        val action = pendingMeshAction
-        pendingMeshAction = null
-        val nearbyOk = Build.VERSION.SDK_INT < 33 || context.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
-        if (nearbyOk && context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) action?.invoke()
-        else android.widget.Toast.makeText(context, "Mesh requires Nearby Devices and precise foreground location for Android Wi-Fi Direct. No GPS is queried.", android.widget.Toast.LENGTH_LONG).show()
-    }
-    fun withMeshPermission(action: () -> Unit) {
-        val needed = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) needed += Manifest.permission.NEARBY_WIFI_DEVICES
-        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            needed += Manifest.permission.ACCESS_COARSE_LOCATION
-            needed += Manifest.permission.ACCESS_FINE_LOCATION
-        }
-        if (needed.isEmpty()) action() else {
-            pendingMeshAction = action
-            meshPermissionLauncher.launch(needed.toTypedArray())
+            android.widget.Toast.makeText(context, NodeRuntimePermissions.REQUIRED_MESSAGE,
+                android.widget.Toast.LENGTH_LONG).show()
         }
     }
 
-    fun withNotificationPermission(action: () -> Unit) {
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingNotificationAction = action
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            action()
+    fun withNodePermissions(action: (() -> Unit)? = null) {
+        val needed = NodeRuntimePermissions.missing(context)
+        if (permissionRequestInFlight) {
+            if (action != null) pendingPermissionAction = action
+            return
+        }
+        if (needed.isEmpty()) {
+            action?.invoke()
+            return
+        }
+        pendingPermissionAction = action
+        permissionRequestInFlight = true
+        runtimePermissionLauncher.launch(needed.toTypedArray())
+    }
+
+    // Run on entering the app after the alpha disclaimer, not after an
+    // Internet check or a Start tap. Already granted permissions are skipped.
+    LaunchedEffect(Unit) {
+        if (!initialPermissionCheckDone) {
+            initialPermissionCheckDone = true
+            withNodePermissions()
         }
     }
 
@@ -310,7 +302,7 @@ private fun NodeScreen(
     fun applyUdpFallback(mode: UdpPortMode) {
         saveUdpPortSettings(mode, policyState.udpPort)
         if (!networkNodeIsLive(nodeState.state, nodeState.mode)) {
-            withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
+            withNodePermissions(nodeViewModel::startNetworkNode)
         }
     }
 
@@ -402,7 +394,7 @@ private fun NodeScreen(
             autoStartedForLink != target
         ) {
             autoStartedForLink = target
-            withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
+            withNodePermissions(nodeViewModel::startNetworkNode)
         }
     }
 
@@ -642,7 +634,7 @@ private fun NodeScreen(
                                 if (policy == NodePowerPolicy.Manual) {
                                     nodeViewModel.setPowerPolicy(policy)
                                 } else {
-                                    withNotificationPermission {
+                                    withNodePermissions {
                                         nodeViewModel.setPowerPolicy(policy)
                                     }
                                 }
@@ -651,7 +643,7 @@ private fun NodeScreen(
                             onScheduleOnMinutes = nodeViewModel::setScheduleOnMinutes,
                             scheduleWaiting = scheduleConnectNowVisible(scheduleNowMs, policyState),
                             onConnectNow = {
-                                        withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
+                                        withNodePermissions(nodeViewModel::startNetworkNode)
                             },
                             startOnBoot = policyState.startOnBoot,
                             onStartOnBoot = nodeViewModel::setStartOnBoot,
@@ -665,7 +657,7 @@ private fun NodeScreen(
                                 if (policy == NodePowerPolicy.Manual) {
                                     nodeViewModel.setPowerPolicy(policy)
                                 } else {
-                                    withNotificationPermission {
+                                    withNodePermissions {
                                         nodeViewModel.setPowerPolicy(policy)
                                     }
                                 }
@@ -674,6 +666,8 @@ private fun NodeScreen(
                             onOffWifiBandwidth = nodeViewModel::setOffWifiBandwidth,
                             onTreatMeteredWifiAsOffWifi = nodeViewModel::setTreatMeteredWifiAsOffWifi,
                         )
+                        HorizontalDivider()
+                        RouterLabSection(running = nodeState.serviceActive)
                         HorizontalDivider()
                         BackgroundLimitsPanel(
                             snapshot = restrictionSnapshot,
@@ -852,11 +846,11 @@ private fun NodeScreen(
                             lastUpEpochMs = policyState.lastNetworkUpEpochMs,
                             resetMessage = resetMessage,
                             onStartNetwork = {
-                                    withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
+                                    withNodePermissions(nodeViewModel::startNetworkNode)
                             },
                             onStop = nodeViewModel::stopNode,
                             onRestart = {
-                                    withMeshPermission { withNotificationPermission(nodeViewModel::restartNetworkNode) }
+                                    withNodePermissions(nodeViewModel::restartNetworkNode)
                             },
                             crashReportPending = crashReportPending,
                             onDismissCrashLog = {
@@ -941,7 +935,7 @@ private fun NodeScreen(
                     onClose = { showSites = false },
                     nodeReady = nodeCanOpenLocalSite(nodeState.state, nodeState.serviceActive),
                     onStartNode = {
-                        withMeshPermission { withNotificationPermission(nodeViewModel::startNetworkNode) }
+                        withNodePermissions(nodeViewModel::startNetworkNode)
                     },
                 )
             } else if (showDappAlerts) {
@@ -949,7 +943,7 @@ private fun NodeScreen(
                     modifier = Modifier.fillMaxSize(),
                     nodeRunning = nodeState.state.isRunning,
                     onClose = { showDappAlerts = false },
-                    onRequestNotificationPermission = ::withNotificationPermission,
+                    onRequestNotificationPermission = { action -> withNodePermissions(action) },
                 )
             } else if (showLogs) {
                 RecentLogsPanel(
@@ -1071,7 +1065,7 @@ private fun NodeScreen(
             restart = restart,
             onConfirm = {
                 pendingRestart = null
-            withMeshPermission { withNotificationPermission(nodeViewModel::restartNetworkNode) }
+                withNodePermissions(nodeViewModel::restartNetworkNode)
                 closeDrawer()
             },
             onDismiss = { pendingRestart = null },

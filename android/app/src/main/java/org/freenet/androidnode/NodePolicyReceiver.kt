@@ -18,6 +18,10 @@ class NodePolicyReceiver : BroadcastReceiver() {
             Log.i(TAG, "Skipping automatic node restoration until the alpha disclaimer is accepted")
             return
         }
+        if (NodeRuntimePermissions.missing(context).isNotEmpty()) {
+            Log.i(TAG, "Skipping automatic node restoration until app permissions are granted")
+            return
+        }
         NodePolicyRepository.initialize(context)
         val policy = NodePolicyRepository.state.value
         if (policy.suspendedByUser) return

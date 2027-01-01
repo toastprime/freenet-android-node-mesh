@@ -212,7 +212,7 @@ internal object PrebuiltNodeProcess {
 
         // Preserve normal WAN operation without a mesh. Use one stable radio
         // port for the current discovery session and one persistent node store.
-        val effectiveUdpPort = mesh?.localPort ?: if (MeshRegistry.running()) MeshRegistry.port() else when(udpPortMode) {
+        val effectiveUdpPort = if (MeshRegistry.running()) MeshRegistry.port() else mesh?.localPort ?: when(udpPortMode) {
             UdpPortMode.Custom -> coercedCustomPort
             UdpPortMode.Saved -> ConfigToml.parseInt(configFile.readText(), ConfigToml.NETWORK_PORT_KEY) ?: java.net.DatagramSocket(0).use { it.localPort }
             UdpPortMode.Random -> java.net.DatagramSocket(0).use { it.localPort }
@@ -282,6 +282,9 @@ internal object PrebuiltNodeProcess {
             put("XDG_CACHE_HOME", context.cacheDir.absolutePath)
             put("TMPDIR", context.cacheDir.absolutePath)
             if (localRoutes != null) put("FREENET_LOCAL_MESH_ROUTES", localRoutes.absolutePath)
+            if (localRoutes != null && win.freecushion.meshnative.RouterLabSettings.enabled(context)) {
+                put("FREENET_LOCAL_MESH_NATIVE_PORT", effectiveUdpPort.toString())
+            }
         }
 
         appendInfoLog("starting process: ${arguments.joinToString(" ")}")

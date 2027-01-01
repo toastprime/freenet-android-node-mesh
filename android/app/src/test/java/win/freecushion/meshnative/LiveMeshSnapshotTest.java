@@ -21,6 +21,28 @@ public class LiveMeshSnapshotTest {
         assertEquals("fmesh1 18\n", new String(LiveMeshSnapshot.encode(18, Collections.emptyList()), StandardCharsets.US_ASCII));
     }
 
+    @Test public void managedRouteUsesDistinctPortAndOpaqueLocalHandle(){
+        MeshRegistry.Link direct=link("192.168.49.2",'a');
+        MeshRegistry.Link station=new MeshRegistry.Link("192.168.137.2","192.168.137.1",key('b'),41400,31389,123L);
+        byte[] bytes=LiveMeshSnapshot.encode(19,Arrays.asList(direct,station));
+        assertEquals(19,LiveMeshSnapshot.revision(bytes));
+        assertEquals("fmesh2 19\n192.168.49.1:31388 192.168.49.2:31389 "+key('a')+
+            " 0\n192.168.137.2:41400 192.168.137.1:31389 "+key('b')+" 123\n",
+            new String(bytes,StandardCharsets.US_ASCII));
+        MeshLinkTable table=new MeshLinkTable();
+        Object owner=new Object();
+        assertEquals(MeshLinkTable.Admission.ADDED,table.admit(owner,direct,true));
+        Object router=new Object();
+        assertEquals(MeshLinkTable.Admission.ADDED,table.admit(router,station,true));
+        assertTrue(table.clear(router));
+        assertEquals(Collections.singletonList(direct),table.snapshot());
+        MeshRegistry.Link clash=new MeshRegistry.Link("192.168.137.2","192.168.137.1",key('b'),31388,31389,123L);
+        assertEquals(MeshLinkTable.Admission.REJECTED,table.admit(router,clash,true));
+        try{LiveMeshSnapshot.encode(20,Arrays.asList(direct,clash));fail("Scoped port collision");}
+        catch(IllegalArgumentException expected){}
+        assertEquals(MeshLinkTable.Admission.REJECTED,table.admit(router,station,false));
+    }
+
     @Test public void rejectPublicLoopbackInvalidAndDuplicateRoutes() {
         for (String ip : Arrays.asList("127.0.0.1", "8.8.8.8", "192.168.49.1", "192.168.49.099", "172.32.0.1", "10.0.0.999")) {
             try { LiveMeshSnapshot.encode(1, Collections.singletonList(link(ip, 'a'))); fail("Accepted invalid route " + ip); }

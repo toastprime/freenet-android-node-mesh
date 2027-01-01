@@ -219,7 +219,7 @@ final class WifiDirectRadio {
     private void invite(MeshDirectory.Candidate candidate,boolean additional){
         if(!additional){intended=candidate;attemptAt=now();lifecycle.move(RadioLifecycle.Phase.INVITING);}
         WifiP2pConfig config=new WifiP2pConfig();config.deviceAddress=candidate.address;config.wps.setup=WpsInfo.PBC;
-        if(!additional)config.groupOwnerIntent=0; // prefer the receiving gateway as owner
+        if(!additional)config.groupOwnerIntent=RouterLabSettings.enabled(context)?15:0; // opt-in relay prefers GO
         listener.status(additional?"Inviting another mesh client":"Requesting Wi-Fi Direct association");
         operation(RadioLifecycle.Operation.CONNECT,cb->manager.connect(channel,config,cb),()->schedule(0),()->{
             directory.failed(candidate.invitation.key,now());

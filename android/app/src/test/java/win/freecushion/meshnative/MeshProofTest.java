@@ -54,6 +54,17 @@ public final class MeshProofTest {
         assertTrue(MeshTiming.WAKE_LEASE_MS<MeshTiming.IDLE_HEARTBEAT_MS);
         assertTrue(MeshTiming.IDLE_READ_TIMEOUT_MS>=4*MeshTiming.IDLE_HEARTBEAT_MS);
     }
+    @Test public void optInRouterKeepsIndependentInterfacesAndRevokesOnlyLostLink() throws Exception {
+        MeshLinkTable table=new MeshLinkTable();Object upstream=new Object(),downstream=new Object();
+        MeshRegistry.Link a=new MeshRegistry.Link("10.88.10.2","10.88.10.1",NativeKeys.generate().publicHex,31388,31389);
+        MeshRegistry.Link b=new MeshRegistry.Link("192.168.49.1","192.168.49.2",NativeKeys.generate().publicHex,31388,31390);
+        assertEquals(MeshLinkTable.Admission.ADDED,table.admit(upstream,a,true));
+        assertEquals(MeshLinkTable.Admission.ADDED,table.admit(downstream,b,true));
+        assertEquals(2,table.snapshot().size());
+        assertEquals(MeshLinkTable.Admission.REJECTED,table.admit(new Object(),a,true));
+        assertEquals(MeshLinkTable.Admission.REJECTED,table.admit(new Object(),new MeshRegistry.Link("10.88.10.2","10.88.10.3",NativeKeys.generate().publicHex,31399,31389),true));
+        assertTrue(table.clear(upstream));assertEquals(java.util.Collections.singletonList(b),table.snapshot());
+    }
     @Test public void authenticatedRoutingWakeIsRenewedAndBounded() {
         assertTrue(MeshTiming.ROUTING_WAKE_LEASE_MS>MeshTiming.IDLE_READ_TIMEOUT_MS);
         assertTrue(MeshTiming.ROUTING_WAKE_RENEW_MS<MeshTiming.ROUTING_WAKE_LEASE_MS);
