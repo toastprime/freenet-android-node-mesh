@@ -1,6 +1,6 @@
 # Freenet Android Node — Mesh Edition
 
-**Experimental, unofficial fork of [HostFat's Freenet Android Node](https://github.com/HostFat/freenet-android-node).** Thanks to HostFat and the original Android contributors for the interface, node management, diagnostics and storage features, and to the [Freenet Project](https://github.com/freenet/freenet-core) for the native engine and protocol. This fork is independent of, and not endorsed by, either upstream project.
+**Experimental, unofficial fork of [HostFat's Freenet Android Node](https://github.com/HostFat/freenet-android-node).** Thanks to HostFat and the original Android contributors for the interface, node management, diagnostics and storage features, and to the [Freenet](https://github.com/freenet/freenet-core) project for the native engine and protocol. This fork is independent of, and not endorsed by, either upstream project.
 
 ## Native mesh (0.20 experimental)
 
